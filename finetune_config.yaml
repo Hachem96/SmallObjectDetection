@@ -1,0 +1,104 @@
+# ============================================================
+# Dataset
+# ============================================================
+
+# Root containing the downloaded VisDrone train/val datasets.
+root: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/visDrone
+
+# Output directory for cropped training/validation data.
+prepared_dataset: /home/ahhachem/datasets/visDroneDataset_sahi
+
+# VisDrone test data used by the existing evaluation script.
+test_images: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/visDrone/VisDrone2019-DET-test-dev/images
+test_annotations: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/visDrone/VisDrone2019-DET-test-dev/annotations
+
+
+# ============================================================
+# SAHI-style preprocessing
+# ============================================================
+
+# Shared model input and crop dimensions, in pixels (H x W).
+# Both must be positive multiples of 32. Example rectangle: 640 x 1024.
+input_height: 640
+input_width: 640
+# Stride on each axis = round(axis crop size * (1 - overlap)).
+# Skip images smaller than either crop dimension. Keep full tiles only;
+# discard leftover strips. Only boxes strictly inside a tile are labeled.
+overlap: 0.20
+
+
+# ============================================================
+# Training output
+# ============================================================
+
+output_dir: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/weights/customSolutions
+
+# Directory used by the test() function.
+evaluation_dir: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/evaluation_results
+
+
+# ============================================================
+# Ultralytics training parameters
+# ============================================================
+
+epochs: 50
+# Diagnostic run: skip validation between epochs; retain final validation/test.
+# Also disables early stopping for this run. Set false to restore normal validation.
+disable_intermediate_validation: true
+# Release unused CUDA cache after every epoch and print allocated/reserved memory.
+clear_cuda_each_epoch: false
+batch: 4
+# imgsz is derived from input_height/input_width by the rectangular trainer.
+# cache=False
+# Validation confidence threshold - filters out low-confidence predictions
+# Default is 0.001. Increase to reduce validation overhead on high-density datasets
+conf: 0.1
+
+device: 0
+
+workers: 0
+
+patience: 30
+
+optimizer: auto
+
+lr0: 0.01
+lrf: 0.01
+weight_decay: 0.0005
+
+warmup_epochs: 3.0
+
+# Augmentation
+hsv_h: 0.015
+hsv_s: 0.7
+hsv_v: 0.4
+
+degrees: 0.0
+translate: 0.1
+scale: 0.5
+shear: 0.0
+perspective: 0.0
+
+flipud: 0.0
+fliplr: 0.5
+
+# Fixed rectangular batches require mosaic and mixup disabled.
+mosaic: 0.0
+mixup: 0.0
+
+close_mosaic: 20
+
+# Reproducibility
+seed: 42
+deterministic: true
+
+# ============================================================
+# Evaluation
+# ============================================================
+
+test_conf: 0.001
+test_iou: 0.7
+test_merge_iou: 0.5
+
+# Ground-truth visibility threshold for test evaluation only.
+test_min_visible_fraction: 0.50

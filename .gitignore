@@ -1,0 +1,11 @@
+﻿__pycache__
+env
+evaluation_results
+one_image_results
+visdrone_size_counts
+weights
+README_rectangular_finetuning.md
+README_UAV_evaluation.md
+README_UAV_subset.md
+README_VisDrone_size_counts.md
+*.txt
