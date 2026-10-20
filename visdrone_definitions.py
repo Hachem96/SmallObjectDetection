@@ -5,6 +5,9 @@ CLASS_NAMES = [
     "awning-tricycle", "bus", "motor",
 ]
 NUM_CLASSES = len(CLASS_NAMES)
+# Same class order and grouping as test/mergeClasses/merged_classes.py.
+MERGED_CLASS_NAMES = ["Person", "Twowheeler", "vehicle"]
+ORIGINAL_TO_MERGED = [0, 0, 1, 2, 2, 2, 1, 1, 2, 1]
 SIZE_RANGES = {
     "small": (0.0, 16.0 * 16.0),
     "medium": (16.0 * 16.0, 32.0 * 32.0),

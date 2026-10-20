@@ -5,6 +5,7 @@ Examples (run in the environment used by finetune_config.yaml):
     python fineTune_yolo26_s21222.py --weights /path/to/yolo26n-p2.pt
     python fineTune_yolo26_s21222.py --disable-intermediate-validation
     python fineTune_yolo26_s21222.py --resume-training true --checkpoint /path/to/last.pt
+    python fineTune_yolo26_s21222.py --resume-training true --checkpoint /path/to/last.pt --epochs 100
 
 --prepareData optionally accepts true/false. When true, preparation is followed
 by training and evaluation. Otherwise the prepared data.yaml must already exist.
@@ -242,12 +243,27 @@ def save_fine_tuned_checkpoint(model):
     return final_checkpoint
 
 
+def resume_epoch_target(config, checkpoint):
+    """Select a total target strictly beyond the completed epoch count."""
+    target = config.get("epochs", checkpoint.get("train_args", {}).get("epochs"))
+    if isinstance(target, bool) or not isinstance(target, int) or target <= 0:
+        raise ValueError("epochs must be a positive integer total target.")
+    completed = checkpoint.get("epoch", -1) + 1
+    if target <= completed:
+        raise ValueError(
+            f"Checkpoint completed {completed} epochs; epochs={target} leaves no training. "
+            f"Set epochs greater than {completed}."
+        )
+    return target
+
+
 def resume_fine_tuning(checkpoint, data_yaml, dataset, config):
     """Resume the modified model, optimizer, scaler and epoch from last.pt.
 
     Ultralytics restores the original run's training recipe and output folder.
     It permits runtime overrides such as batch/imgsz/workers/device/validation;
-    epochs, optimizer, LR and augmentation settings remain checkpoint values.
+    epochs is the configurable total target, including already completed epochs.
+    Optimizer, LR recipe and augmentation settings remain checkpoint values.
     The configured data.yaml supplies the train/val images and YOLO annotations.
     """
     validate_prepared_dataset(data_yaml, config)
@@ -267,15 +283,14 @@ def resume_fine_tuning(checkpoint, data_yaml, dataset, config):
         raise ValueError("Prepared dataset class names/order do not match the resume checkpoint.")
 
     saved_args = model.ckpt.get("train_args", {})
-    if model.ckpt["epoch"] + 1 >= saved_args.get("epochs", float("inf")):
-        raise ValueError("This checkpoint already completed its saved training epoch target.")
-    runtime_keys = {"batch", "imgsz", "device", "workers", "patience", "close_mosaic", "rect", "multi_scale", "mosaic", "mixup"}
+    target_epochs = resume_epoch_target(config, model.ckpt)
+    runtime_keys = {"epochs", "batch", "imgsz", "device", "workers", "patience", "close_mosaic", "rect", "multi_scale", "mosaic", "mixup"}
     configured_args = build_train_arguments(config)
     train_args = {key: value for key, value in configured_args.items() if key in runtime_keys}
     for key in ("cache", "plots", "channels_last", "save_period"):
         if key in config:
             train_args[key] = config[key]
-    train_args.update(data=str(data_yaml), resume=str(checkpoint.resolve()))
+    train_args.update(data=str(data_yaml), resume=str(checkpoint.resolve()), epochs=target_epochs)
     configure_training_callbacks(model, train_args, config)
     unchanged = {
         key: saved_args.get(key)
@@ -286,6 +301,7 @@ def resume_fine_tuning(checkpoint, data_yaml, dataset, config):
         print(f"Resume retains these checkpoint settings instead of changed config values: {unchanged}")
     print(f"Resuming from: {checkpoint}")
     print(f"Next epoch: {model.ckpt['epoch'] + 2}; configured dataset: {data_yaml}")
+    print(f"Total epoch target: {target_epochs}; remaining epochs: {target_epochs - model.ckpt['epoch'] - 1}")
     print(f"Resume runtime configuration: {train_args}")
     model.train(trainer=RectangularDetectionTrainer, **train_args)
     return save_fine_tuned_checkpoint(model)
@@ -324,6 +340,7 @@ def main():
         help="Restore training from --checkpoint (default: false).",
     )
     parser.add_argument("--checkpoint", "--checkpoint-path", help="Path to an unfinished run's last.pt.")
+    parser.add_argument("--epochs", type=int, help="Total epoch target, including completed epochs on resume; overrides config epochs.")
     parser.add_argument(
         "--disable-intermediate-validation", action="store_true",
         help="Skip validation between epochs and disable early stopping; keep final validation.",
@@ -336,6 +353,10 @@ def main():
     if args.resume_training and (args.weights or args.p2_yaml):
         parser.error("Resume restores its architecture/weights from --checkpoint; omit --weights and --p2-yaml.")
     config = load_config(args.config)
+    if args.epochs is not None:
+        if args.epochs <= 0:
+            parser.error("--epochs must be positive.")
+        config["epochs"] = args.epochs
     input_dimensions(config)
     if args.disable_intermediate_validation:
         config["disable_intermediate_validation"] = True

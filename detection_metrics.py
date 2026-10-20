@@ -13,8 +13,10 @@ def selected_mask(gt, size_range, class_id=None, object_filter=None):
     if class_id is not None:
         mask &= gt["classes"] == class_id
     if object_filter is not None:
-        key, value = object_filter
-        mask &= gt[key] == value
+        # Keep the existing (key, value) interface and allow joint attributes.
+        filters = object_filter.items() if isinstance(object_filter, dict) else [object_filter]
+        for key, value in filters:
+            mask &= gt[key] == value
     return mask
 
 
@@ -34,7 +36,7 @@ def overlap_matrices(boxes, gt_boxes, dtype=np.float64):
 def evaluate_group_multi_iou(predictions, ground_truth, size_range=ALL_SIZES,
                              class_id=None, object_filter=None, *, region_overlap="ioa",
                              thresholds=None, ap_function=None, progress=True,
-                             legacy_float32=False):
+                             legacy_float32=False, return_matches=False):
     """Compute all nine APs together; overlap geometry is calculated once.
 
     Matching remains greedy by confidence and class at each IoU threshold.
@@ -52,7 +54,7 @@ def evaluate_group_multi_iou(predictions, ground_truth, size_range=ALL_SIZES,
         raise ValueError("An AP integration function is required")
     scores_all, tp_all, ignored_all = [], [], []
     total_gt = sum(int(selected_mask(gt, size_range, class_id, object_filter).sum()) for gt in ground_truth.values())
-    if total_gt == 0:
+    if total_gt == 0 and not return_matches:
         return [None] * threshold_count
     image_ids = [key for key in predictions if key in ground_truth]
     for frame_index, image_id in enumerate(image_ids, 1):
@@ -101,21 +103,26 @@ def evaluate_group_multi_iou(predictions, ground_truth, size_range=ALL_SIZES,
         scores_all.append(scores)
         tp_all.append(tp)
         ignored_all.append(ignored)
-    if total_gt == 0:
-        return [None] * threshold_count
-    if not scores_all:
-        return [0.0] * threshold_count
-    order = np.argsort(-np.concatenate(scores_all), kind="stable")
-    tp = np.concatenate(tp_all)[order]
-    ignored = np.concatenate(ignored_all)[order]
+    scores = np.concatenate(scores_all) if scores_all else np.empty(0)
+    order = np.argsort(-scores, kind="stable")
+    tp = np.concatenate(tp_all)[order] if tp_all else np.zeros((0, threshold_count), dtype=bool)
+    ignored = (np.concatenate(ignored_all)[order] if ignored_all
+               else np.zeros((0, threshold_count), dtype=bool))
     aps = []
     for threshold_index in range(threshold_count):
+        if total_gt == 0:
+            aps.append(None)
+            continue
         valid_tp = tp[~ignored[:, threshold_index], threshold_index]
         if not len(valid_tp):
             aps.append(0.0)
             continue
         cum_tp = np.cumsum(valid_tp)
         aps.append(ap_function(cum_tp / total_gt, cum_tp / np.arange(1, len(valid_tp) + 1)))
+    if return_matches:
+        return aps, {"scores": scores[order], "tp": tp, "ignored": ignored,
+                     "total_gt": total_gt, "image_count": len(ground_truth),
+                     "iou_thresholds": thresholds}
     return aps
 
 

@@ -17,11 +17,13 @@ from eval_yolo26_visDrone import generate_crops, class_aware_nms
 # ======================== EDIT THESE PARAMETERS ========================
 # Relative paths below are resolved relative to this script, not your terminal.
 # Use your VisDrone-trained checkpoint to get VisDrone class names.
-IMAGE_PATH = "../visDrone/VisDrone2019-DET-test-dev/images/9999938_00000_d_0000377.jpg"
-MODEL_PATH = "../weights/customSolutions/yolo26n-p2-s21222_640-6/weights/last.pt"
-CROP_SIZE = 640
+IMAGE_PATH = "../visDroneVideo/VisDrone2019-VID-test-dev/sequences/uav0000119_02301_v/0000100.jpg"
+MODEL_PATH = "../weights/customSolutions/yolo26n-p2-s21222_512x640/weights/best.pt"
+# Crop and YOLO input size in HEIGHT x WIDTH order.
+CROP_HEIGHT = 512
+CROP_WIDTH = 640
 OVERLAP_PERCENT = 20.0             # 20 means 20% overlap between crops.
-CONFIDENCE_THRESHOLD = 0.4         # Display only confidence strictly > this.
+CONFIDENCE_THRESHOLD = 0.5         # Display only confidence strictly > this.
 PREDICTION_IOU = 0.5               # YOLO NMS inside each crop.
 MERGE_IOU = 0.5                    # Class-aware NMS across crops.
 MAX_DETECTIONS_PER_CROP = 500
@@ -48,10 +50,10 @@ def predict_image(model, image):
     Ground-truth boxes and matching are never used to select predictions.
     """
     height, width = image.shape[:2]
-    tiles = generate_crops(width, height, CROP_SIZE, OVERLAP_PERCENT / 100.0)
+    tiles = generate_crops(width, height, (CROP_HEIGHT, CROP_WIDTH), OVERLAP_PERCENT / 100.0)
     collected = []
     for index, (x1, y1, x2, y2) in enumerate(tiles, 1):
-        kwargs = dict(source=image[y1:y2, x1:x2], imgsz=CROP_SIZE,
+        kwargs = dict(source=image[y1:y2, x1:x2], imgsz=(CROP_HEIGHT, CROP_WIDTH), rect=False,
                       conf=CONFIDENCE_THRESHOLD, iou=PREDICTION_IOU,
                       max_det=MAX_DETECTIONS_PER_CROP, verbose=False)
         if DEVICE is not None:
@@ -105,10 +107,12 @@ def annotate_image(image, boxes, scores, classes, names):
 def main():
     if not 0 <= CONFIDENCE_THRESHOLD <= 1:
         raise ValueError("CONFIDENCE_THRESHOLD must be in [0, 1]")
-    if not 0 <= OVERLAP_PERCENT < 100 or CROP_SIZE <= 0:
-        raise ValueError("Require positive CROP_SIZE and OVERLAP_PERCENT in [0, 100)")
+    if not 0 <= OVERLAP_PERCENT < 100 or CROP_HEIGHT <= 0 or CROP_WIDTH <= 0:
+        raise ValueError("Require positive CROP_HEIGHT/CROP_WIDTH and OVERLAP_PERCENT in [0, 100)")
     if not 0 < PREDICTION_IOU <= 1 or not 0 < MERGE_IOU <= 1:
         raise ValueError("PREDICTION_IOU and MERGE_IOU must be in (0, 1]")
+    # Validate both axis strides before loading a checkpoint.
+    generate_crops(CROP_WIDTH, CROP_HEIGHT, (CROP_HEIGHT, CROP_WIDTH), OVERLAP_PERCENT / 100.0)
     image_path, model_path = resolve_path(IMAGE_PATH), resolve_path(MODEL_PATH)
     if not image_path.is_file():
         raise FileNotFoundError(f"Set IMAGE_PATH to an existing image: {image_path}")
@@ -119,6 +123,7 @@ def main():
         raise RuntimeError(f"Cannot read image: {image_path}")
     model = YOLO(str(model_path))
     print(f"Image: {image_path}\nModel: {model_path}", flush=True)
+    print(f"Crop/model input H x W: {CROP_HEIGHT} x {CROP_WIDTH}", flush=True)
     print(f"Class names come from the checkpoint: {model.names}", flush=True)
     boxes, scores, classes = predict_image(model, image)
     annotated = annotate_image(image, boxes, scores, classes, model.names)

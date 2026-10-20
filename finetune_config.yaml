@@ -6,7 +6,7 @@
 root: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/visDrone
 
 # Output directory for cropped training/validation data.
-prepared_dataset: /home/ahhachem/datasets/visDroneDataset_sahi
+prepared_dataset: /home/ahhachem/datasets/visDroneDataset_512_640_mergeClasses
 
 # VisDrone test data used by the existing evaluation script.
 test_images: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/visDrone/VisDrone2019-DET-test-dev/images
@@ -19,7 +19,7 @@ test_annotations: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/visDrone/VisDr
 
 # Shared model input and crop dimensions, in pixels (H x W).
 # Both must be positive multiples of 32. Example rectangle: 640 x 1024.
-input_height: 640
+input_height: 512
 input_width: 640
 # Stride on each axis = round(axis crop size * (1 - overlap)).
 # Skip images smaller than either crop dimension. Keep full tiles only;
@@ -31,7 +31,7 @@ overlap: 0.20
 # Training output
 # ============================================================
 
-output_dir: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/weights/customSolutions
+output_dir: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/weights/customSolutions/MegeClasses
 
 # Directory used by the test() function.
 evaluation_dir: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/evaluation_results
@@ -41,10 +41,12 @@ evaluation_dir: /mnt/c/Users/ahhac/Desktop/smallObjectDetection/evaluation_resul
 # Ultralytics training parameters
 # ============================================================
 
-epochs: 50
+# Total target for fresh AND resumed s21222 training.
+# Example: resume after epoch 40 with epochs: 100 to run 60 more epochs.
+epochs: 100
 # Diagnostic run: skip validation between epochs; retain final validation/test.
 # Also disables early stopping for this run. Set false to restore normal validation.
-disable_intermediate_validation: true
+disable_intermediate_validation: false
 # Release unused CUDA cache after every epoch and print allocated/reserved memory.
 clear_cuda_each_epoch: false
 batch: 4

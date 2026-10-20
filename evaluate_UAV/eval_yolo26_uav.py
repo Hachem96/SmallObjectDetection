@@ -8,12 +8,18 @@ import argparse
 import csv
 import json
 import re
+from evaluation_dimensions import (
+    add_inference_dimension_arguments, crop_dimensions, resolve_inference_dimensions,
+)
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from detection_metrics import overlap_matrices, evaluate_group_multi_iou as _evaluate_group_multi_iou
+from visdrone_threshold_metrics import (
+    METRIC_IOU, METRIC_CONFIDENCE, fixed_threshold_metrics, detection_curves, save_curve_plots,
+)
 
 from eval_yolo26_visDrone import SIZE_RANGES, box_iou, compute_ap, generate_crops, class_aware_nms, crop_ground_truth, prepare_tiled_ground_truth
 
@@ -140,6 +146,8 @@ def resolve_class_map(names, explicit=None):
 def predict_standard(model, image, class_map, imgsz=640, conf=0.001, iou=0.5, device=None):
     kwargs = dict(source=image, imgsz=imgsz, conf=conf, iou=iou,
                   verbose=False, max_det=300, classes=list(class_map))
+    if isinstance(imgsz, (tuple, list)):
+        kwargs["rect"] = False  # Use the requested H,W even for small edge tiles.
     if device is not None:
         kwargs["device"] = device
     result = model.predict(**kwargs)[0]
@@ -156,7 +164,9 @@ def predict_standard(model, image, class_map, imgsz=640, conf=0.001, iou=0.5, de
 
 
 def predict_tiled(model, image, class_map, crop_size=640, overlap=0.2,
-                  conf=0.001, iou=0.5, merge_iou=0.5, device=None):
+                  conf=0.001, iou=0.5, merge_iou=0.5, device=None, *,
+                  crop_height=None, crop_width=None):
+    crop_size = crop_dimensions(crop_size, crop_height, crop_width)
     height, width = image.shape[:2]
     detections = []
     for x1, y1, x2, y2 in generate_crops(width, height, crop_size, overlap):
@@ -246,20 +256,27 @@ def evaluate_group_at_iou(predictions, ground_truth, iou_threshold,
     return compute_ap(cum_tp / total_gt, cum_tp / np.maximum(cum_tp + cum_fp, 1e-12))
 
 
-def evaluate_predictions(predictions, ground_truth):
+def evaluate_predictions(predictions, ground_truth, *, return_curves=False):
+    """AP and fixed IoU/confidence 0.5 metrics for every existing report group."""
     rows = []
+    overall_curves = None
     sizes = {"all": ALL_SIZES, **SIZE_RANGES}
     total_groups = (1 + len(CLASS_NAMES)
                     + sum(len(attributes) for attributes in SEQUENCE_ATTRIBUTES.values())
                     + sum(len(attributes) for attributes in OBJECT_ATTRIBUTES.values()))
     total_metrics = len(sizes) * total_groups
     def add(group, attribute, subset, size, size_range, class_id=None, object_filter=None):
-        count = sum(int(selected_mask(gt, size_range, class_id, object_filter).sum()) for gt in subset.values())
-        aps = evaluate_group_multi_iou(predictions, subset, size_range, class_id, object_filter) if count else [None] * 9
+        nonlocal overall_curves
+        aps, matches = evaluate_group_multi_iou(
+            predictions, subset, size_range, class_id, object_filter, return_matches=True)
+        count = matches["total_gt"]
         rows.append(dict(group=group, attribute=attribute, size=size,
                          semantic_class="pooled" if class_id is None else CLASS_NAMES[class_id],
                          images=len(subset), objects=count, AP50=aps[0],
-                         mAP50_90=None if not count else float(np.mean(aps))))
+                         mAP50_90=None if not count else float(np.mean(aps)),
+                         **fixed_threshold_metrics(matches)))
+        if group == "overall" and size == "all":
+            overall_curves = detection_curves(matches)
         print(f"[metrics {len(rows)}/{total_metrics}] {group}/{attribute}/{size}: {count} GT", flush=True)
     for size, size_range in sizes.items():
         add("overall", "all", ground_truth, size, size_range)
@@ -274,14 +291,14 @@ def evaluate_predictions(predictions, ground_truth):
         for attribute, value in attributes.items():
             for size, size_range in sizes.items():
                 add(group, attribute, ground_truth, size, size_range, object_filter=(group, value))
-    return rows
+    return (rows, overall_curves) if return_curves else rows
 
 
 def evaluate_group_multi_iou(predictions, ground_truth, size_range=ALL_SIZES,
-                             class_id=None, object_filter=None):
+                             class_id=None, object_filter=None, *, return_matches=False):
     return _evaluate_group_multi_iou(
         predictions, ground_truth, size_range, class_id, object_filter,
-        region_overlap="ioa", ap_function=compute_ap)
+        region_overlap="ioa", ap_function=compute_ap, return_matches=return_matches)
 
 
 def write_csv(path, rows):
@@ -292,8 +309,16 @@ def write_csv(path, rows):
 
 
 def run_model(model_path, ground_truth, sequences, args, configuration):
+    if not 0 <= args.conf <= METRIC_CONFIDENCE:
+        raise ValueError("conf must be in [0, 0.5] to measure metrics at confidence 0.5")
     result_dir = Path(args.output) / Path(model_path).stem / configuration
+    inference_confidence_floor = args.conf
     if args.reuse_predictions:
+        settings_path = result_dir / "evaluation_settings.json"
+        cached_settings = json.loads(settings_path.read_text()) if settings_path.is_file() else {}
+        inference_confidence_floor = cached_settings.get("conf")
+        if inference_confidence_floor is not None and not 0 <= inference_confidence_floor <= METRIC_CONFIDENCE:
+            raise ValueError("Cached predictions used a confidence floor above 0.5; rerun inference with --conf <= 0.5")
         cache_path = result_dir / "predictions.npy"
         predictions = np.load(cache_path, allow_pickle=True).item()
         if set(predictions) != set(ground_truth):
@@ -340,22 +365,35 @@ def run_model(model_path, ground_truth, sequences, args, configuration):
     if not args.reuse_predictions:
         np.save(result_dir / "predictions.npy", predictions, allow_pickle=True)
     (result_dir / "evaluation_settings.json").write_text(
-        json.dumps(dict(vars(args), configuration=configuration), indent=2), encoding="utf-8")
+        json.dumps(dict(vars(args), conf=inference_confidence_floor, configuration=configuration,
+                        metric_iou=METRIC_IOU, metric_confidence=METRIC_CONFIDENCE,
+                        accuracy_definition="TP/(TP+FP+FN)"), indent=2), encoding="utf-8")
     print("Evaluating attribute and size groups...", flush=True)
-    rows = evaluate_predictions(predictions, evaluation_gt)
-    metadata = dict(vars(args), configuration=configuration, model=str(model_path),
+    rows, curves = evaluate_predictions(predictions, evaluation_gt, return_curves=True)
+    curves["inference_confidence_floor"] = inference_confidence_floor
+    curves["coverage_note"] = (
+        "Curves cover only saved post-NMS detections; lowering a threshold cannot recover discarded boxes. "
+        "Caches without settings metadata have unknown confidence coverage.")
+    metadata = dict(vars(args), conf=inference_confidence_floor, configuration=configuration, model=str(model_path),
                     class_mapping=mapping, test_sequences=sequences, image_count=len(ground_truth),
                     predictions_source="saved predictions.npy" if args.reuse_predictions else "live inference",
                     size_ranges={key: [a, None if np.isinf(b) else b] for key, (a, b) in SIZE_RANGES.items()},
                     crop_gt_min_visible_fraction=args.min_visible_fraction if configuration == "sahi" else None,
                     crop_gt_rule="Require visible/original bbox pixel area >= min_visible_fraction; count once in merged evaluation if eligible in any crop" if configuration == "sahi" else None,
-                    metric_convention="Pooled class-aware AP; IoUs 0.50:0.05:0.90; GT-defined size/attribute membership; excluded same-class GT ignored; ignore-region IoA >= 0.5")
-    (result_dir / "metrics.json").write_text(json.dumps(dict(metadata=metadata, results=rows), indent=2, allow_nan=False), encoding="utf-8")
+                    metric_convention="Pooled class-aware AP; IoUs 0.50:0.05:0.90; GT-defined size/attribute membership; excluded same-class GT ignored; ignore-region IoA >= 0.5",
+                    metric_definitions=dict(iou_threshold=METRIC_IOU, confidence_threshold=METRIC_CONFIDENCE,
+                                            precision="TP/(TP+FP)", recall="TP/(TP+FN)",
+                                            accuracy="Detection accuracy: TP/(TP+FP+FN); no true-negative count",
+                                            undefined_values="null when a denominator is zero"))
+    (result_dir / "metrics.json").write_text(
+        json.dumps(dict(metadata=metadata, results=rows, overall_curves_iou50=curves),
+                   indent=2, allow_nan=False), encoding="utf-8")
     write_csv(result_dir / "metrics.csv", rows)
     write_csv(result_dir / "metrics_attributes.csv", [r for r in rows if r["group"] in {*SEQUENCE_ATTRIBUTES, *OBJECT_ATTRIBUTES} and r["size"] == "all"])
     write_csv(result_dir / "metrics_attributes_by_size.csv", [r for r in rows if r["group"] in {*SEQUENCE_ATTRIBUTES, *OBJECT_ATTRIBUTES} and r["size"] != "all"])
     write_csv(result_dir / "metrics_class_by_size.csv", [r for r in rows if r["group"] == "vehicle_class" and r["size"] != "all"])
     write_csv(result_dir / "metrics_per_class_overall.csv", [r for r in rows if r["group"] == "vehicle_class" and r["size"] == "all"])
+    write_csv(result_dir / "overall_roc_froc_iou50.csv", curves["points"])
     write_csv(result_dir / "frames.csv", [dict(image_id=key, sequence=gt["sequence"], frame=gt["frame"], image_path=gt["image_path"], objects=len(gt["boxes"])) for key, gt in ground_truth.items()])
     if configuration == "sahi":
         write_csv(result_dir / "crop_gt_counts.csv", crop_rows)
@@ -363,11 +401,13 @@ def run_model(model_path, ground_truth, sequences, args, configuration):
                 {key: dict(eligible=gt["crop_eligible"],
                            max_visible_fraction=gt["max_crop_visible_fraction"])
                  for key, gt in evaluation_gt.items()}, allow_pickle=True)
+    save_curve_plots(curves, result_dir)
     for row in rows:
         if row["group"] == "overall":
             print(row)
     print(f"Results saved to: {result_dir}", flush=True)
     return rows
+
 
 
 def main():
@@ -381,13 +421,9 @@ def main():
     parser.add_argument("--attributes", help="Override M_attr/test directory; defines test membership")
     parser.add_argument("--output", help="Default: UAV_Dataset/evaluation_results")
     parser.add_argument("--configuration", nargs="+", choices=["standard", "sahi"], default=["standard", "sahi"])
-    overlap = parser.add_mutually_exclusive_group()
-    overlap.add_argument("--overlap", type=float, default=0.2, help="Overlap fraction in [0, 1), e.g. 0.20")
-    overlap.add_argument("--overlap-percent", type=float, help="Overlap percentage in [0, 100), e.g. 20")
-    parser.add_argument("--crop-size", type=int, default=640)
+    add_inference_dimension_arguments(parser)
     parser.add_argument("--min-visible-fraction", type=float, default=0.5,
                         help="Minimum fraction of original GT pixel area visible in a crop, in [0, 1]. Default: 0.5")
-    parser.add_argument("--imgsz", type=int, default=640, help="Standard inference image size")
     parser.add_argument("--conf", type=float, default=0.001)
     parser.add_argument("--iou", type=float, default=0.5)
     parser.add_argument("--merge-iou", type=float, default=0.5)
@@ -396,14 +432,12 @@ def main():
     args = parser.parse_args()
     if not 0.0 <= args.min_visible_fraction <= 1.0:
         parser.error("--min-visible-fraction must be in [0, 1]")
-    if args.overlap_percent is not None:
-        args.overlap = args.overlap_percent / 100.0
-    if not 0 <= args.overlap < 1 or args.crop_size <= 0 or args.imgsz <= 0:
-        parser.error("Require positive crop-size/imgsz and overlap in [0, 1)")
-    if round(args.crop_size * (1 - args.overlap)) <= 0:
-        parser.error("Overlap produces a zero-pixel stride")
-    if not 0 <= args.conf <= 1 or not 0 < args.iou <= 1 or not 0 < args.merge_iou <= 1:
-        parser.error("Require conf in [0, 1] and IoU thresholds in (0, 1]")
+    try:
+        resolve_inference_dimensions(args)
+    except (OSError, ValueError, TypeError) as exc:
+        parser.error(str(exc))
+    if not 0 <= args.conf <= METRIC_CONFIDENCE or not 0 < args.iou <= 1 or not 0 < args.merge_iou <= 1:
+        parser.error("Require conf in [0, 0.5] for fixed confidence-0.5 metrics, and IoU thresholds in (0, 1]")
     root = Path(args.dataset).resolve()
     args.dataset = str(root)
     args.images = str(Path(args.images).resolve() if args.images else root / "UAV-benchmark-M")

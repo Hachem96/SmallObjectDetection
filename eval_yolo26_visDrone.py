@@ -1,5 +1,8 @@
 import argparse
 import json
+from evaluation_dimensions import (
+    add_inference_dimension_arguments, crop_dimensions, resolve_inference_dimensions,
+)
 from pathlib import Path
 
 import cv2
@@ -8,7 +11,13 @@ import pandas as pd
 
 from ultralytics import YOLO
 from detection_metrics import evaluate_group_multi_iou as _evaluate_group_multi_iou
-from visdrone_definitions import CLASS_NAMES, NUM_CLASSES, SIZE_RANGES
+from visdrone_definitions import (
+    CLASS_NAMES, NUM_CLASSES, SIZE_RANGES, MERGED_CLASS_NAMES, ORIGINAL_TO_MERGED,
+)
+from visdrone_attribute_metrics import attribute_rows, ATTRIBUTE_RULE
+from visdrone_threshold_metrics import (
+    METRIC_IOU, METRIC_CONFIDENCE, fixed_threshold_metrics, detection_curves, save_curve_plots,
+)
 
 
 # ============================================================
@@ -145,6 +154,8 @@ def load_visdrone_ground_truth(annotation_dir,image_dir):
         boxes = []
         classes = []
         ignored_boxes = []
+        occlusion = []
+        truncation = []
 
         with open(ann_file, "r") as f:
             lines = f.readlines()
@@ -169,6 +180,8 @@ def load_visdrone_ground_truth(annotation_dir,image_dir):
             # Valid VisDrone classes
             elif 1 <= category <= 10:
                 boxes.append(box)
+                truncation.append(int(values[6]))
+                occlusion.append(int(values[7]))
                 # 1..10 -> 0..9
                 classes.append(category - 1)
 
@@ -182,6 +195,8 @@ def load_visdrone_ground_truth(annotation_dir,image_dir):
             "height": height,
             "boxes": np.asarray(boxes, dtype=np.float32),
             "classes": np.asarray(classes,dtype=np.int64),
+            "occlusion": np.asarray(occlusion, dtype=np.int64),
+            "truncation": np.asarray(truncation, dtype=np.int64),
             "ignored_boxes": np.asarray(ignored_boxes,dtype=np.float32),
         }
 
@@ -192,7 +207,8 @@ def load_visdrone_ground_truth(annotation_dir,image_dir):
 # Crop generation
 # ============================================================
 
-def generate_crops(image_width, image_height, crop_size=640, overlap=0.2):
+def generate_crops(image_width, image_height, crop_size=640, overlap=0.2, *,
+                   crop_height=None, crop_width=None):
     """
     Generate square or rectangular crops (crop_size is an integer or H,W pair).
     overlap=0.2 means: stride = 640 * (1 - 0.2) = 512 pixels
@@ -205,7 +221,7 @@ def generate_crops(image_width, image_height, crop_size=640, overlap=0.2):
     if not 0.0 <= overlap < 1.0:
         raise ValueError("overlap must be in [0, 1)")
 
-    crop_height, crop_width = (crop_size, crop_size) if isinstance(crop_size, int) else crop_size
+    crop_height, crop_width = crop_dimensions(crop_size, crop_height, crop_width)
     if min(crop_height, crop_width) <= 0:
         raise ValueError("Crop dimensions must be positive")
     stride_x = int(round(crop_width * (1.0 - overlap)))
@@ -310,6 +326,8 @@ def predict_standard(model,image, imgsz=640,conf=0.001, iou=0.7,device=None):
         "max_det": 300,
     }
 
+    if isinstance(imgsz, (tuple, list)):
+        kwargs["rect"] = False
     if device is not None:
         kwargs["device"] = device
 
@@ -344,7 +362,7 @@ def predict_standard(model,image, imgsz=640,conf=0.001, iou=0.7,device=None):
 # ============================================================
 
 def predict_tiled(model, image, crop_size=640, overlap=0.2,conf=0.001, iou=0.7,
-                  merge_iou=0.5,device=None):
+                  merge_iou=0.5,device=None, *, crop_height=None, crop_width=None):
     """
     SAHI-style inference.
 
@@ -357,6 +375,7 @@ def predict_tiled(model, image, crop_size=640, overlap=0.2,conf=0.001, iou=0.7,
     5. Keep the highest-confidence box among overlapping boxes.
     """
 
+    crop_size = crop_dimensions(crop_size, crop_height, crop_width)
     image_height, image_width = image.shape[:2]
 
     crops = generate_crops(image_width=image_width, image_height=image_height,
@@ -373,6 +392,7 @@ def predict_tiled(model, image, crop_size=640, overlap=0.2,conf=0.001, iou=0.7,
         kwargs = {
             "source": crop,
             "imgsz": crop_size,
+            "rect": False,
             "conf": conf,
             "iou": iou,
             "verbose": False,
@@ -591,20 +611,23 @@ def evaluate_group_at_iou(predictions, ground_truth, iou_threshold,
     return compute_ap(recall, precision)
 
 
-def _ap50_and_map(predictions, ground_truth, size_range, class_id=None):
+def _ap50_and_map(predictions, ground_truth, size_range, class_id=None, *, return_matches=False):
     thresholds = np.arange(0.50, 0.91, 0.05)
     values = _evaluate_group_multi_iou(
         predictions, ground_truth, size_range, class_id,
         region_overlap="iou", thresholds=thresholds, ap_function=compute_ap,
-        legacy_float32=True)
+        legacy_float32=True, return_matches=return_matches)
+    if return_matches:
+        values, matches = values
     aps = np.asarray([np.nan if value is None else value for value in values], dtype=np.float32)
     ap50 = aps[0]
     mean_ap = np.nan if np.isnan(aps).all() else float(np.nanmean(aps))
-    return (None if np.isnan(ap50) else float(ap50),
-            None if np.isnan(mean_ap) else float(mean_ap))
+    values = (None if np.isnan(ap50) else float(ap50),
+              None if np.isnan(mean_ap) else float(mean_ap))
+    return (*values, matches) if return_matches else values
 
 
-def evaluate_predictions(predictions, ground_truth):
+def _evaluate_taxonomy(predictions, ground_truth, class_names, taxonomy):
     """Return four complementary views of detector performance.
 
     size_pooled: each SIZE_RANGES entry is treated as one pooled evaluation
@@ -612,53 +635,90 @@ def evaluate_predictions(predictions, ground_truth):
     class_by_size: AP for each semantic class inside each size category.
     overall: one pooled AP over every GT object while preserving class identity.
     per_class_overall: AP for each semantic class across all object sizes.
+
+    Every group also includes precision, recall, detection accuracy and TP/FP/FN
+    at IoU >= 0.5 and confidence >= 0.5. Overall ROC/FROC sweep confidence.
     """
     results = {
         "size_pooled": {},
         "class_by_size": {},
         "overall": {},
         "per_class_overall": {},
+        "metric_definitions": {
+            "iou_threshold": METRIC_IOU, "confidence_threshold": METRIC_CONFIDENCE,
+            "precision": "TP/(TP+FP)", "recall": "TP/(TP+FN)",
+            "accuracy": "Detection accuracy: TP/(TP+FP+FN); no true-negative count",
+            "undefined_values": "null when a denominator is zero",
+            "size_rule": "GT area determines size; same-class GT outside group is ignored; unmatched predictions remain FP",
+        },
     }
     completed = 0
-    total_metrics = (len(SIZE_RANGES) + 1) * (NUM_CLASSES + 1)
+    total_metrics = (len(SIZE_RANGES) + 1) * (len(class_names) + 1)
     def measure(label, size_range, class_id=None):
         nonlocal completed
-        values = _ap50_and_map(predictions, ground_truth, size_range, class_id)
+        ap50, map5090, matches = _ap50_and_map(
+            predictions, ground_truth, size_range, class_id, return_matches=True)
+        values = {"AP50": ap50, "mAP50_90": map5090, **fixed_threshold_metrics(matches)}
+        if label == "overall":
+            results["overall_curves_iou50"] = detection_curves(matches)
         completed += 1
-        print(f"[metrics {completed}/{total_metrics}] {label}", flush=True)
+        print(f"[{taxonomy} metrics {completed}/{total_metrics}] {label}", flush=True)
         return values
 
     # 1) Primary size metrics: all semantic classes pooled into each size group.
     for size_name, size_range in SIZE_RANGES.items():
-        ap50, map5090 = measure(f"size/{size_name}", size_range)
-        results["size_pooled"][size_name] = {
-            "AP50": ap50,
-            "mAP50_90": map5090,
-        }
+        results["size_pooled"][size_name] = measure(f"size/{size_name}", size_range)
 
     # 2) Semantic class x size breakdown.
     for size_name, size_range in SIZE_RANGES.items():
         results["class_by_size"][size_name] = {}
-        for class_id, class_name in enumerate(CLASS_NAMES):
-            ap50, map5090 = measure(f"class/{class_name}/{size_name}", size_range, class_id)
-            results["class_by_size"][size_name][class_name] = {
-                "AP50": ap50,
-                "mAP50_90": map5090,
-            }
+        for class_id, class_name in enumerate(class_names):
+            results["class_by_size"][size_name][class_name] = measure(
+                f"class/{class_name}/{size_name}", size_range, class_id)
 
     # 3) Overall pooled metric over all objects/classes/sizes.
     all_sizes = (0.0, float("inf"))
-    ap50, map5090 = measure("overall", all_sizes)
-    results["overall"] = {"AP50": ap50, "mAP50_90": map5090}
+    results["overall"] = measure("overall", all_sizes)
 
     # 4) Overall metric for each semantic class, independent of size.
-    for class_id, class_name in enumerate(CLASS_NAMES):
-        ap50, map5090 = measure(f"class/{class_name}/all", all_sizes, class_id)
-        results["per_class_overall"][class_name] = {
-            "AP50": ap50,
-            "mAP50_90": map5090,
-        }
+    for class_id, class_name in enumerate(class_names):
+        results["per_class_overall"][class_name] = measure(f"class/{class_name}/all", all_sizes, class_id)
 
+    results["attribute_metrics"] = attribute_rows(
+        predictions, ground_truth, dict(enumerate(class_names)), SIZE_RANGES,
+        compute_ap, taxonomy=taxonomy)
+    results["metric_definitions"]["attribute_rule"] = ATTRIBUTE_RULE
+
+    return results
+
+
+def evaluate_predictions(predictions, ground_truth):
+    """Evaluate original ten-class outputs and their three-class remapping.
+
+    Reuse boxes, scores, ignore regions and crop eligibility for both views.
+    No second inference or additional NMS is performed; merged duplicates are
+    scored by the normal one-to-one matching rules.
+    """
+    results = _evaluate_taxonomy(predictions, ground_truth, CLASS_NAMES, "original")
+    mapping = np.asarray(ORIGINAL_TO_MERGED, dtype=np.int64)
+    merged_predictions = {
+        image_id: dict(pred, classes=mapping[np.asarray(pred["classes"], dtype=np.int64)])
+        for image_id, pred in predictions.items()
+    }
+    merged_gt = {
+        image_id: dict(gt, original_classes=np.asarray(gt["classes"]).copy(),
+                       classes=mapping[np.asarray(gt["classes"], dtype=np.int64)])
+        for image_id, gt in ground_truth.items()
+    }
+    results["merged_classes"] = _evaluate_taxonomy(
+        merged_predictions, merged_gt, MERGED_CLASS_NAMES, "merged")
+    results["merged_classes"]["class_mapping"] = {
+        name: MERGED_CLASS_NAMES[ORIGINAL_TO_MERGED[i]]
+        for i, name in enumerate(CLASS_NAMES)
+    }
+    results["merged_classes"]["prediction_rule"] = (
+        "Remap original post-NMS class IDs; keep all saved boxes and scores; "
+        "no additional inference or NMS. Duplicate merged detections count as FP.")
     return results
 
 
@@ -669,11 +729,18 @@ def evaluate_predictions(predictions, ground_truth):
 def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
               overlap=0.2, crop_size=640, prediction_conf=0.001, prediction_iou=0.7, 
               merge_iou=0.5, device=None, min_visible_fraction=0.5,
-              reuse_predictions=False):
+              reuse_predictions=False, crop_height=None, crop_width=None, imgsz=None):
     """
     Run one YOLO26 checkpoint under one configuration.
     """
 
+    crop_height, crop_width = crop_dimensions(crop_size, crop_height, crop_width)
+    crop_size = (crop_height, crop_width)
+    imgsz = crop_size if imgsz is None else imgsz
+    # Reject invalid axis strides before loading data or a checkpoint.
+    generate_crops(crop_width, crop_height, crop_size, overlap)
+    if not 0 <= prediction_conf <= METRIC_CONFIDENCE:
+        raise ValueError("prediction_conf must be in [0, 0.5] to measure metrics at confidence 0.5")
     model_name = Path(model_path).stem
     if not 0.0 <= min_visible_fraction <= 1.0:
         raise ValueError("min_visible_fraction must be in [0, 1]")
@@ -685,9 +752,15 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
 
     ground_truth = load_visdrone_ground_truth(annotation_dir=annotation_dir, image_dir=image_dir,)
     result_dir = Path(output_dir) / model_name / configuration
+    inference_confidence_floor = prediction_conf
     if configuration not in ("standard", "sahi"):
         raise ValueError(f"Unknown configuration: {configuration}")
     if reuse_predictions:
+        config_path = result_dir / "configuration.json"
+        cached_config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        inference_confidence_floor = cached_config.get("prediction_conf")
+        if inference_confidence_floor is not None and not 0 <= inference_confidence_floor <= METRIC_CONFIDENCE:
+            raise ValueError("Cached predictions used a confidence floor above 0.5; rerun inference with --conf <= 0.5")
         cache_path = result_dir / "predictions.npy"
         predictions = np.load(cache_path, allow_pickle=True).item()
         missing = set(ground_truth) - set(predictions)
@@ -742,7 +815,7 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
 
         if configuration == "standard":
 
-            boxes, scores, classes = predict_standard(model=model, image=str(image_file), imgsz=640,
+            boxes, scores, classes = predict_standard(model=model, image=str(image_file), imgsz=imgsz,
                                                       conf=prediction_conf, iou=prediction_iou,
                                                       device=device)
 
@@ -793,33 +866,59 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
         np.save(result_dir / "predictions.npy", predictions, allow_pickle=True)
     with open(result_dir / "configuration.json", "w") as f:
         json.dump({"configuration": configuration, "crop_size": crop_size,
+                   "crop_height": crop_height, "crop_width": crop_width, "imgsz": imgsz,
                    "overlap": overlap, "min_visible_fraction": min_visible_fraction,
                    "reuse_predictions": reuse_predictions,
-                   "prediction_conf": prediction_conf, "prediction_iou": prediction_iou,
+                   "prediction_conf": inference_confidence_floor, "prediction_iou": prediction_iou,
                    "merge_iou": merge_iou}, f, indent=4)
 
     metrics = evaluate_predictions(predictions=predictions, ground_truth=evaluation_gt)
+    metrics["overall_curves_iou50"]["inference_confidence_floor"] = inference_confidence_floor
+    metrics["overall_curves_iou50"]["coverage_note"] = (
+        "Curves cover only saved post-NMS detections; lowering a threshold cannot recover discarded boxes. "
+        "For reused caches, use the original prediction_conf; cache completeness cannot be inferred from boxes.")
+    merged_metrics = metrics["merged_classes"]
+    merged_metrics["overall_curves_iou50"]["inference_confidence_floor"] = inference_confidence_floor
+    merged_metrics["overall_curves_iou50"]["coverage_note"] = metrics["overall_curves_iou50"]["coverage_note"]
 
     # --------------------------------------------------------
     # Print results
     # --------------------------------------------------------
 
+    def metric_columns(values):
+        return {"AP@0.50": values["AP50"], "mAP@0.50:0.90": values["mAP50_90"],
+                "Precision@IoU0.50/conf0.50": values["precision"],
+                "Recall@IoU0.50/conf0.50": values["recall"],
+                "Detection_accuracy@IoU0.50/conf0.50": values["accuracy"],
+                "TP": values["TP"], "FP": values["FP"], "FN": values["FN"], "GT": values["GT"]}
+
     rows = []
     for size_name in SIZE_RANGES:
         rows.append({
             "group": size_name,
-            "AP@0.50": metrics["size_pooled"][size_name]["AP50"],
-            "mAP@0.50:0.90": metrics["size_pooled"][size_name]["mAP50_90"],
+            **metric_columns(metrics["size_pooled"][size_name]),
         })
     rows.append({
         "group": "overall",
-        "AP@0.50": metrics["overall"]["AP50"],
-        "mAP@0.50:0.90": metrics["overall"]["mAP50_90"],
+        **metric_columns(metrics["overall"]),
     })
     df = pd.DataFrame(rows)
 
     print("\n")
     print(df.to_string(index=False))
+    merged_rows = [dict(group=size, **metric_columns(values))
+                   for size, values in merged_metrics["size_pooled"].items()]
+    merged_rows.append(dict(group="overall", **metric_columns(merged_metrics["overall"])))
+    merged_df = pd.DataFrame(merged_rows)
+    print("\nMerged classes: Person, Twowheeler, vehicle")
+    print(merged_df.to_string(index=False))
+    merged_class_rows = []
+    for size in ("all", *SIZE_RANGES):
+        for name in MERGED_CLASS_NAMES:
+            values = (merged_metrics["per_class_overall"][name] if size == "all"
+                      else merged_metrics["class_by_size"][size][name])
+            merged_class_rows.append(dict(size=size, **{"class": name}, **metric_columns(values)))
+    print(pd.DataFrame(merged_class_rows).to_string(index=False))
 
     # --------------------------------------------------------
     # Save results
@@ -832,11 +931,14 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
     result_dir.mkdir(parents=True, exist_ok=True)
     with open(result_dir / "configuration.json", "w") as f:
         json.dump({"configuration": configuration, "crop_size": crop_size,
+                   "crop_height": crop_height, "crop_width": crop_width, "imgsz": imgsz,
                    "overlap": overlap,
                    "min_visible_fraction": min_visible_fraction,
                    "reuse_predictions": reuse_predictions,
-                   "prediction_conf": prediction_conf, "prediction_iou": prediction_iou,
+                   "prediction_conf": inference_confidence_floor, "prediction_iou": prediction_iou,
                    "merge_iou": merge_iou,
+                   "metric_iou": METRIC_IOU, "metric_confidence": METRIC_CONFIDENCE,
+                   "accuracy_definition": "TP/(TP+FP+FN)",
                    "crop_gt_rule": "GT must have positive visible area and visible/original area >= min_visible_fraction in at least one crop; count once after merging"},
                   f, indent=4)
     if configuration == "sahi":
@@ -851,6 +953,19 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
         json.dump(metrics, f, indent=4)
 
     df.to_csv(result_dir / "metrics.csv", index=False)
+    pd.DataFrame(metrics["attribute_metrics"] + merged_metrics["attribute_metrics"]).to_csv(
+        result_dir / "metrics_class_size_occlusion_truncation.csv", index=False)
+    merged_df.to_csv(result_dir / "metrics_merged.csv", index=False)
+    pd.DataFrame(merged_class_rows).to_csv(result_dir / "metrics_merged_classes.csv", index=False)
+    pd.DataFrame(merged_metrics["attribute_metrics"]).to_csv(
+        result_dir / "metrics_merged_class_size_occlusion_truncation.csv", index=False)
+    merged_curve_dir = result_dir / "merged_classes"
+    merged_curve_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(merged_metrics["overall_curves_iou50"]["points"]).to_csv(
+        merged_curve_dir / "overall_roc_froc_iou50.csv", index=False)
+    save_curve_plots(merged_metrics["overall_curves_iou50"], merged_curve_dir)
+    curves = metrics["overall_curves_iou50"]
+    pd.DataFrame(curves["points"]).to_csv(result_dir / "overall_roc_froc_iou50.csv", index=False)
 
     class_size_rows = []
     for size_name in SIZE_RANGES:
@@ -858,8 +973,7 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
             values = metrics["class_by_size"][size_name][class_name]
             class_size_rows.append({
                 "size": size_name, "class": class_name,
-                "AP@0.50": values["AP50"],
-                "mAP@0.50:0.90": values["mAP50_90"],
+                **metric_columns(values),
             })
     pd.DataFrame(class_size_rows).to_csv(
         result_dir / "metrics_class_by_size.csv", index=False)
@@ -869,11 +983,11 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
         values = metrics["per_class_overall"][class_name]
         class_rows.append({
             "class": class_name,
-            "AP@0.50": values["AP50"],
-            "mAP@0.50:0.90": values["mAP50_90"],
+            **metric_columns(values),
         })
     pd.DataFrame(class_rows).to_csv(
         result_dir / "metrics_per_class_overall.csv", index=False)
+    save_curve_plots(curves, result_dir)
 
     # Save predictions
     # Predictions were saved before evaluation, and reuse never overwrites them.
@@ -929,19 +1043,7 @@ def main():
         choices=["standard", "sahi"],
     )
 
-    parser.add_argument(
-        "--overlap",
-        type=float,
-        default=0.20,
-        help="SAHI crop overlap. Default=0.20",
-    )
-
-    parser.add_argument(
-        "--crop-size",
-        type=int,
-        default=640,
-        help="SAHI crop size. Default=640",
-    )
+    add_inference_dimension_arguments(parser)
     parser.add_argument(
         "--min-visible-fraction", type=float, default=0.5,
         help="Minimum fraction of original GT pixel area visible in a crop, in [0, 1]. Default=0.5",
@@ -978,6 +1080,10 @@ def main():
     )
 
     args = parser.parse_args()
+    try:
+        resolve_inference_dimensions(args)
+    except (OSError, ValueError, TypeError) as exc:
+        parser.error(str(exc))
 
     if not 0.0 <= args.min_visible_fraction <= 1.0:
         parser.error("--min-visible-fraction must be in [0, 1]")
@@ -993,7 +1099,9 @@ def main():
                 output_dir=args.output,
                 configuration=configuration,
                 overlap=args.overlap,
-                crop_size=args.crop_size,
+                crop_height=args.crop_height,
+                crop_width=args.crop_width,
+                imgsz=args.imgsz,
                 prediction_conf=args.conf,
                 prediction_iou=args.iou,
                 merge_iou=args.merge_iou,

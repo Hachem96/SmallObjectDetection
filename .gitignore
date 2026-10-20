@@ -9,3 +9,6 @@ README_UAV_evaluation.md
 README_UAV_subset.md
 README_VisDrone_size_counts.md
 *.txt
+reports
+test
+test_visdrone_attributes.py

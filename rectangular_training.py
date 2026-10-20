@@ -50,6 +50,23 @@ class RectangularDetectionValidator(DetectionValidator):
 
 
 class RectangularDetectionTrainer(DetectionTrainer):
+    def check_resume(self, overrides):
+        """Apply the epoch target after restoring the checkpoint's recipe.
+
+        BaseTrainer calls this before initializing self.epochs or the scheduler.
+        """
+        resume_overrides = dict(overrides or {})
+        requested_epochs = None
+        if self.args.resume:
+            requested_epochs = resume_overrides.pop("epochs", None)
+            if requested_epochs is not None and (
+                    isinstance(requested_epochs, bool)
+                    or not isinstance(requested_epochs, int) or requested_epochs <= 0):
+                raise ValueError("epochs must be a positive integer total target.")
+        super().check_resume(resume_overrides)
+        if self.resume and requested_epochs is not None:
+            self.args.epochs = requested_epochs
+
     def build_dataset(self, img_path, mode="train", batch=None):
         self.args.rect = True
         self.args.multi_scale = 0.0
