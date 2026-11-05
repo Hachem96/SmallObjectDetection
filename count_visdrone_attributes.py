@@ -5,7 +5,7 @@ import csv
 import json
 from pathlib import Path
 
-from visdrone_definitions import CLASS_NAMES
+from common.visdrone_definitions import CLASS_NAMES
 
 MERGED = {1: 'Person', 2: 'Person', 3: 'Twowheeler', 7: 'Twowheeler',
           8: 'Twowheeler', 10: 'Twowheeler', 4: 'vehicle', 5: 'vehicle',

@@ -1,0 +1,80 @@
+"""Keep full score vectors attached to the evaluator's selected detection boxes."""
+import numpy as np
+
+
+def make_model(checkpoint):
+    import torch
+    from ultralytics import YOLO
+    from ultralytics.models.yolo.detect.predict import DetectionPredictor
+    from ultralytics.utils import nms, ops
+
+    class ScorePredictor(DetectionPredictor):
+        def postprocess(self, preds, img, orig_imgs, **kwargs):
+            raw = preds[0] if isinstance(preds, (tuple, list)) else preds
+            nc = len(self.model.names)
+            end2end = getattr(self.model, "end2end", False)
+            if end2end:
+                if raw.shape[-1] != 6 + nc:
+                    raise RuntimeError("Detection head did not preserve full class scores")
+            else:
+                if raw.shape[1] != 4 + nc:
+                    raise RuntimeError("Expected a YOLO detection head with 4 + nc channels")
+                # NMS carries extra channels along with the exact selected anchor.
+                raw = torch.cat((raw, raw[:, 4:4 + nc]), dim=1)
+            selected = nms.non_max_suppression(
+                raw, self.args.conf, self.args.iou, nc=nc,
+                max_det=self.args.max_det, end2end=end2end)
+            if not isinstance(orig_imgs, list):
+                orig_imgs = ops.convert_torch2numpy_batch(orig_imgs)
+            results = self.construct_results([p[:, :6].clone() for p in selected], img, orig_imgs)
+            for result, pred in zip(results, selected):
+                result.class_scores = pred[:, 6:6 + nc].detach().float().cpu().numpy()
+            return results
+
+    model = YOLO(checkpoint)
+    if model.task != "detect" or len(model.names) != 10:
+        raise ValueError("Use a detection checkpoint with the 10 original VisDrone classes in definition order")
+    head = model.model.model[-1]
+    if getattr(head, "end2end", False):
+        if not hasattr(head, "get_topk_index"):
+            raise RuntimeError("This end-to-end head lacks score-preserving postprocessing; update Ultralytics")
+        original = head.postprocess
+
+        def preserve_scores(preds):
+            # The original top-k selects boxes/labels unchanged and gathers the
+            # duplicated scores as extra channels using the same anchor indices.
+            return original(torch.cat((preds, preds[..., 4:14]), dim=-1))
+
+        head.postprocess = preserve_scores
+    return model, ScorePredictor
+
+
+def predict(model, predictor, image, args, configuration, evaluator):
+    height, width = image.shape[:2]
+    crops = (evaluator.generate_crops(width, height, args.crop_size, args.overlap)
+             if configuration == "sahi" else [(0, 0, width, height)])
+    batches = []
+    for x1, y1, x2, y2 in crops:
+        kwargs = dict(source=image[y1:y2, x1:x2], predictor=predictor,
+                      imgsz=args.crop_size if configuration == "sahi" else args.imgsz,
+                      conf=args.conf, iou=args.iou, max_det=300, verbose=False,
+                      save=False)
+        if configuration == "sahi" or isinstance(args.imgsz, (tuple, list)):
+            kwargs["rect"] = False
+        if args.device is not None:
+            kwargs["device"] = args.device
+        result = model.predict(**kwargs)[0]
+        boxes = result.boxes.xyxy.cpu().numpy().copy()
+        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]] + x1, 0, width)
+        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]] + y1, 0, height)
+        batches.append(dict(boxes=boxes, scores=result.boxes.conf.cpu().numpy(),
+                            classes=result.boxes.cls.cpu().numpy().astype(np.int64),
+                            class_scores=result.class_scores))
+    pred = {key: np.concatenate([b[key] for b in batches]) for key in batches[0]}
+    valid = (np.isfinite(pred["boxes"]).all(axis=1) & np.isfinite(pred["scores"])
+             & np.isfinite(pred["class_scores"]).all(axis=1)
+             & (pred["boxes"][:, 2:] > pred["boxes"][:, :2]).all(axis=1))
+    pred = {key: value[valid] for key, value in pred.items()}
+    # Evaluation performs one within-class duplicate merge at IoU > 0.5.
+    # Keep raw tile candidates here so cached predictions can be reprocessed.
+    return pred

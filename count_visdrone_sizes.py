@@ -13,7 +13,7 @@ import json
 import math
 from pathlib import Path
 
-from visdrone_definitions import CLASS_NAMES, SIZE_RANGES
+from common.visdrone_definitions import CLASS_NAMES, SIZE_RANGES
 
 
 def empty_counts():

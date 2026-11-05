@@ -1,0 +1,32 @@
+# Use the same dimensions/overlap as your ALREADY PREPARED ten-class VisDrone dataset.
+# This is a WSL example; edit prepared_dataset for your actual prepared folder.
+# Merged VisDrone class datasets are not supported by this 10+1-class trainer.
+prepared_dataset: /home/ahhachem/datasets/visDroneDataset_512_640
+input_height: 512
+input_width: 640
+overlap: 0.20
+
+epochs: 80
+batch: 4
+device: 0
+workers: 0
+patience: 30
+optimizer: auto
+lr0: 0.01
+lrf: 0.01
+weight_decay: 0.0005
+warmup_epochs: 3.0
+hsv_h: 0.015
+hsv_s: 0.
+hsv_v: 0.4
+degrees: 0.0
+translate: 0.1
+scale: 0.5
+shear: 0.0
+perspective: 0.0
+flipud: 0.0
+fliplr: 0.5
+seed: 42
+deterministic: true
+disable_intermediate_validation: false
+clear_cuda_each_epoch: false
