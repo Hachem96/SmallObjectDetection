@@ -1,37 +1,35 @@
 # VisDrone evaluation
 
-[Global project guide](../README.md)
+[Project guide](../README.md)
 
+Evaluate a VisDrone checkpoint and inspect its predictions:
 
-## Evaluate VisDrone (test) dataset
+- Compare full-image (`standard`) and tiled (`sahi`) inference.
+- Export original-class and merged-class metrics by object size and annotation attributes.
+- View confusion matrices for all ground-truth objects or only detected objects.
 
-Run from the repository root:
+## Before you start
+
+Use the environment described in the [project setup](../README.md). Run commands from the **repository root**. Replace example paths with your own.
+
+You need a checkpoint with the **ten original VisDrone classes in definition order**, plus test-dev images and their **original VisDrone annotations**. Converted YOLO labels are not evaluation inputs.
+
+## 1. Evaluate a checkpoint
 
 ```bash
-python eval/eval_yolo26_visDrone.py \
-  --models /path/to/best.pt \
-  --images /path/to/VisDrone/images \
-  --annotations /path/to/VisDrone/annotations \
-  --configuration standard sahi \
-  --crop-height 640 \   
-  --crop-width 640   \
-  --overlap 0.20 \
-  --device 0 
+python eval/eval_yolo26_visDrone.py --models /path/to/best.pt --images /path/to/VisDrone2019-DET-test-dev/images --annotations /path/to/VisDrone2019-DET-test-dev/annotations --configuration standard sahi --crop-height 512 --crop-width 640 --overlap 0.20 --device 0 --output ../evaluation_results
 ```
 
-- Checkpoints must use the ten original VisDrone classes in definition order.
-- classification task selects the class with the maximum confidence threshold. 
-- Merged classes are formed **after prediction** by remapping the original
-winning label: Person (pedestrian, people), Twowheeler (bicycle, tricycle,
-awning-tricycle, motor), vehicle (car, van, truck, bus).
+- Use `standard`, `sahi`, or both after `--configuration`.
+- Pass several checkpoints after `--models` to evaluate them sequentially.
+- Use `--config fineTuning/finetune_config.yaml` instead of explicit dimensions and overlap to reuse your training settings. Dataset paths still come from `--images` and `--annotations`.
+- Use `--device cpu` for CPU inference.
+- Keep the inference confidence floor low for AP evaluation; `--conf` defaults to `0.001`.
 
-## Reports
-
-Default output is `<repository parent>/evaluation_results/`.
-The directory is created automatically.
+Reports are saved under:
 
 ```text
-evaluation_results/<checkpoint name>/<standard or sahi>/
+<output>/<checkpoint stem>/<standard or sahi>/
   metrics_original.csv
   metrics_merged.csv
   confusion_matrices_original.html
@@ -41,108 +39,103 @@ evaluation_results/<checkpoint name>/<standard or sahi>/
     confusion_matrices_original.html
     confusion_matrices_merged.html
 ```
-- **`metrics_original.csv`** — Reports AP at IoU 0.50, MAP over IoU thresholds 0.05–0.95, class-independent detection percentage, and GT counts for the ten original classes. Includes class, size, occlusion, and truncation combinations, with overall totals.
 
-- **`metrics_merged.csv`** — Contains the same metrics and breakdowns after mapping predictions and GT into the three merged classes: Person, Twowheeler, and vehicle.
+Without `--output`, the results root is `evaluation_results/` beside the repository. Open the CSVs for numeric results and the HTML files in a browser.
 
-- **`confusion_matrices_original.html`** — Shows original-class confusion matrices overall and per size, including missed or below-threshold GT in a background column. Titles report weighted classification accuracy over all GT and geometric detection percentage.
+## 2. Understand the metrics
 
-- **`confusion_matrices_merged.html`** — Shows the corresponding overall and per-size confusion matrices for the three merged classes, using the same matching and confidence rules.
+**AP** uses IoU 0.50. **MAP** averages IoU thresholds 0.05, 0.10, ..., 0.95. This differs from the common mAP50–95 convention.
 
-- **`confusion_matrices_tuned.html`** — Contains two overall confusion matrices, original and merged, after separately selecting confidence thresholds that maximize foreground macro-F1 on the evaluation data. Background rows represent unmatched predictions, while background columns represent missed or rejected GT.
+CSV rows cover class, size, occlusion, and truncation groups. AP and MAP are populated for rows where both occlusion and truncation are `overall`; attribute-specific rows leave AP and MAP blank. Overall AP/MAP average the classes with ground truth in that size group equally.
 
-- **`classification_evaluation/confusion_matrices_original.html`** — Evaluates classification only for GT overlapped by at least one prediction at IoU > 0.50, overall and per size. Uses the highest-confidence overlapping prediction without a classification cutoff, excluding missed GT from classification accuracy.
-
-- **`classification_evaluation/confusion_matrices_merged.html`** — Provides the same detected-GT-only classification analysis for the three merged classes, separating classification performance from missed detections.
-
-TRaw full-score prediction caches and inference metadata
-live separately under `evaluation_results/.prediction_cache/<checkpoint>/<mode>/`.
-
- `--reuse-predictions` validates checkpoint identity and inference settings and
-requires this cache format. 
-
-Legacy caches without full scores require fresh
-inference. Only load trusted prediction caches (`numpy` pickle format).
-
-## CSV metrics
-
-Both CSVs have exactly these columns:
+The CSV columns are:
 
 ```text
-class,size,occluded,truncated,AP,MAP,percentage Detection (ignore class),number of GT
+class,size,occluded,truncated,AP,MAP,percentage Detection (ignore class),number of GT,class recall,weighted accuracy,correct GT,detected GT
 ```
 
-- Category 0 ignored regions and category 11 other objects are
-not evaluated as foreground. 
-- Rows with class `overall` average class AP equally among classes with GT in the selected group. These are class averages, not pooled precision-recall curves. 
-- Predictions matching same-class GT outside an attribute/size group are ignored for that group; other unmatched predictions are false positives. 
-- Overlaps with category 0 ignored regions are ignored at the corresponding IoU threshold.
-- Detection percentage is **100 × covered GT / number of GT**, ignoring class.
-Each GT is covered if **any** retained box has IoU >= 0.50, regardless of its
-label. 
+For the ground-truth-based diagnostics, each object selects the highest-IoU prediction with **IoU > 0.50**. Ties prefer higher confidence, then the original prediction index. Objects match independently, so a prediction can cover several overlapping ground-truth objects.
 
-GT box area in original image pixels defines size:
+- **Detection percentage:** `100 × detected GT / all GT`, regardless of predicted class.
+- **Class recall / weighted accuracy:** `100 × correctly classified GT / all GT`. Missed objects count against the score.
+- **Correct GT / detected GT:** counts used to calculate those percentages.
 
-| Size | Area interval |
-|---|---|
-| small | [0, 16×16) |
-| medium | [16×16, 32×32) |
-| large | [32×32, 64×64) |
-| X_large | [64×64, infinity) |
+Category 0 ignored regions and category 11 other objects are excluded as foreground. AP matching handles ignored regions and predictions matching same-class ground truth outside the selected size group.
 
+Merged labels are formed after prediction by remapping the original winning class: Person (pedestrian, people), Twowheeler (bicycle, tricycle, awning-tricycle, motor), and vehicle (car, van, truck, bus).
 
-## Duplicate merging and confusion matrices
+## 3. Read the confusion matrices
 
-The evaluator removes duplicate predictions, regardless of their predicted classes:
-- Boxes are processed from highest to lowest confidence.
-- Each retained box removes lower-confidence boxes that overlap it with IoU > 0.50.
-- The retained box keeps its coordinates and class scores. Nothing is averaged.
-- For example, if a car box with confidence 0.90 overlaps a van box with confidence 0.70 above this threshold, only the car box remains.
+Rows are true classes; columns are predicted classes. Main matrices use the highest-IoU match described above and the maximum class score to choose the predicted label. There is **no classification confidence cutoff**. `--classification-conf` is retained for compatibility and does not change these main matrices.
 
-Main confusion matrices
-confusion_matrices_original.html and confusion_matrices_merged.html each contain five matrices: one overall matrix and one for each size group.
-- Rows show the true classes; columns show the predicted classes.
-- Each ground-truth object (GT) selects the highest-confidence prediction that overlaps it with IoU ≥ 0.50.
-- One prediction may match several overlapping GT objects in these matrices.
-- Missed GT objects and matched predictions below --classification-conf (default 0.50) appear in the background column.
-- Predictions that do not match any GT are excluded.
+- The main original/merged files include all ground truth. Only objects without a matching box appear in the background column. Unmatched predictions are excluded.
+- Files under `classification_evaluation/` include only detected ground truth and have no background class. Their accuracy measures classification among detected objects.
+- `confusion_matrices_tuned.html` selects separate original/merged cutoffs to maximize foreground macro-F1 on the evaluation data. It uses confidence-ordered, one-to-one matching at IoU >= 0.50. Treat these tuned scores as fitted results, not held-out estimates.
 
-Classification-only matrices
-- The HTML files under classification_evaluation/ measure classification performance using only detected GT objects. 
-- A GT is included if at least one retained prediction overlaps it with IoU ≥ 0.50.
-- The highest-confidence overlapping prediction supplies its class.
-- There is no background class: class of each prediction is the maximum confidence score
-- Missed GT objects and unmatched predictions are excluded.
-These reports show how well the model classifies objects it successfully locates.
+In tuned matrices, the background row represents unmatched predictions; the background column represents missed or rejected ground truth. The background/background cell counts rejected unmatched candidates. Macro-F1 excludes background; equal optima prefer the higher cutoff.
 
+Duplicate merging retains the highest-confidence box and its full class-score vector, suppressing lower-confidence boxes **within the same predicted class** at IoU > 0.50. Coordinates and scores are not averaged. Official reports perform this deduplication at 0.50 before merged-label remapping.
 
-Matrices after threshold tuning
-- confusion_matrices_tuned.html contains two overall matrices: one for the original classes and one for the merged classes.
-- A separate confidence cutoff is selected for each class set to maximize macro-F1.
-- Macro-F1 gives every foreground class equal weight. Background is excluded, and undefined class F1 values count as zero.
-- If several cutoffs give the same best score, the higher cutoff is selected.
+## 4. Reuse predictions
 
-- The background cells mean:  
-  - Background row: predictions that do not match a GT object.
-  - Background column: missed GT objects or matched predictions rejected by the selected cutoff.
-  - Background/background cell: unmatched predictions rejected by the cutoff. 
+Add `--reuse-predictions` to the evaluation command to load a compatible cache. Checkpoint identity and inference settings are validated. If they differ, rerun without this flag.
 
+Full-score caches and inference metadata are stored separately:
 
-## Other evaluation workflows
+```text
+<output>/.prediction_cache/<checkpoint stem>/<mode>/
+```
 
-- [UAVDT evaluation and subset export](evaluate_UAV/README.md)
-- [DroneVehicle evaluation](evaluate_visDroneVehicule/README.md)
-- [xView detection and fine-tuned-model evaluation](../XVIEW/README.md)
+Legacy caches without full class scores require fresh inference. Load only trusted caches because they use NumPy's pickle format.
 
-## Predict one image
-
-The single-image visualization script is retained in `eval/testOneImageVisDrone.py`:
+## 5. Visualize one image
 
 ```bash
-python eval/testOneImageVisDrone.py --image /path/to/image.jpg --model /path/to/best.pt --output /path/to/prediction.jpg --device cpu --no-show
+python eval/testOneImageVisDrone.py --image /path/to/image.jpg --model /path/to/best.pt --output ./prediction.jpg --height 512 --width 640 --overlap-percent 20 --device cpu --no-show
 ```
 
-It tiles the image, draws all surviving predictions using checkpoint class names,
-and saves the annotated result. Use `--height`, `--width`, `--overlap-percent`,
-`--conf`, `--iou` and `--merge-iou` to override its editable defaults. Relative
-paths resolve from the repository root. Omit `--no-show` to open the saved image.
+The script saves tiled predictions drawn on the image. Omit `--no-show` to open the result. Relative paths resolve from the repository root.
+
+For saved examples of missed objects or false positives, edit the settings at the top of `eval/save_missed_visdrone_objects.py`, then run:
+
+```bash
+python eval/save_missed_visdrone_objects.py
+```
+
+## More workflows
+
+- [Classification-error analysis and threshold comparisons](../improveClassification/README.md).
+- [UAVDT evaluation and subset export](evaluate_UAV/README.md).
+- [xView detection and target-class fine-tuning](../XVIEW/README.md).
+
+Use `--help` on CLI entrypoints for all options. Scripts with editable settings are documented as such above.
+
+## Reference: size groups
+
+Sizes use ground-truth box area in original image pixels.
+
+| Size | Area in pixels squared |
+|---|---|
+| `small` | 0 to less than 256 |
+| `medium` | 256 to less than 1024 |
+| `large` | 1024 to less than 4096 |
+| `X_large` | 4096 or more |
+
+## Reference: scripts and supporting modules
+
+| File or folder | Purpose |
+|---|---|
+| `eval_yolo26_visDrone.py` | Main VisDrone evaluation CLI |
+| `testOneImageVisDrone.py` | Save predictions drawn on one image |
+| `save_missed_visdrone_objects.py` | Export visual examples of missed objects or false positives |
+| `confusionMatrixClassification.py` | Compare classification with and without tuned confidence cutoffs |
+| `examineClassification.py` | Export per-object classification-error diagnostics |
+| `full_scores.py` | Model loading and prediction with complete class-score vectors |
+| `inference.py` | Standard/tiled inference and AP helpers |
+| `prediction_merging.py` | Merge duplicate boxes within each predicted class |
+| `detection_metrics.py` | Matching and AP calculations |
+| `gt_condition_metrics.py` | Ground-truth-based detection and classification diagnostics |
+| `visdrone_reports.py` | Official VisDrone CSV and HTML reports |
+| `classification_thresholds.py` | Confidence-threshold selection and background-aware matrices |
+| `evaluation_reports.py`, `visdrone_threshold_metrics.py`, `visdrone_attribute_metrics.py` | Additional report and metric helpers |
+| `evaluate_UAV/` | UAVDT evaluation, subset export, and visualization |

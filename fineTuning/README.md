@@ -1,130 +1,148 @@
 # YOLO26 fine-tuning
 
-[Global project guide](../README.md)
+[Project guide](../README.md)
 
-Run commands from the repository root. Scripts also support module execution,
-for example `python -m fineTuning.fineTune_yolo26_s21222 --help`.
+Prepare VisDrone data and train a YOLO26 detector. This folder supports:
 
-| File | Purpose |
-|---|---|
-| `download_list_yoloModels.py` | Download official YOLO26 weights; no download on import |
-| `create_yolo26_p2.py` | Initialize P2 models from compatible standard weights |
-| `fineTune_yolo26_visDrone.py` | Prepare tiled VisDrone data or fine-tune standard checkpoints |
-| `fineTune_yolo26_s21222.py` | Train/resume the modified nano P2 architecture |
-| `common.py` | Shared annotation/crop preparation, config loading, training options and test evaluation |
-| `rectangular_training.py` | Shared trainer/validator and prepared-dataset checks |
-| `convert_visDrone_yolo.py` | Standalone original-annotation conversion |
-| `finetune_config.yaml` | Existing dataset, training and evaluation configuration |
-| `improveClassification/` | Optional classification-loss schedule and training entrypoint |
+- Fine-tuning standard YOLO26 checkpoints.
+- Training a modified nano P2 model (`s21222`) with detection strides 2, 4, 8, and 16.
+- Resuming s21222 training and evaluating the final checkpoint on VisDrone test-dev.
 
-Download and P2 initialization remain separate steps:
+## 1. Set up the environment and data
 
-```bash
-python fineTuning/download_list_yoloModels.py
-python fineTuning/download_list_yoloModels.py --models yolo26n.pt --output-dir ../weights
-python fineTuning/create_yolo26_p2.py --models ../weights/yolo26n.pt --yaml ../yolo26-p2.yaml --output-dir ../weights_p2
-```
+Follow the [project setup](../README.md) to install dependencies and download VisDrone-DET. Run all commands below from the **repository root**.
 
-The download default is `weights/` beside the repository, independent of the
-working directory. No network downloads are triggered merely by importing it.
-The s21222 trainer searches sibling `weights_p2/` and `weights/` plus the legacy
-repository `weights/`, preferring a P2 checkpoint. Explicit `--weights` takes
-precedence. Its default configuration is the YAML beside the script. Dataset
-and output paths inside configuration files keep their existing semantics:
-absolute paths remain absolute, and relative paths are relative to the working
-directory. The checked-in configuration values have been preserved.
+Edit [finetune_config.yaml](finetune_config.yaml). Set these paths for your machine:
 
-Both trainers call the same evaluation helper. Outputs go to
-`<evaluation_dir>/<checkpoint stem>/sahi/`, without an extra repeated model
-directory. Reports follow [the evaluation contract](../eval/README.md).
-Root copies and forwarding scripts have been removed; use the folder paths
-above. Dataset-specific XVIEW tools import these shared helpers by package name.
+- `root`: directory containing the original VisDrone train and validation splits.
+- `prepared_dataset`: a separate output directory for generated tiles and labels.
+- `test_images` and `test_annotations`: original test-dev images and annotations.
+- `output_dir`: training runs and checkpoints.
+- `evaluation_dir`: reports generated after training.
 
-## Crop dimensions and training behavior
+Relative paths resolve from your working directory. Replace the checked-in machine-specific paths before starting.
 
-Both `fineTune_yolo26_visDrone.py` and `fineTune_yolo26_s21222.py` use
-`finetune_config.yaml`. Set the shared crop/model input size there:
+Set the tile dimensions and training parameters in the same file:
 
 ```yaml
-input_height: 640
-input_width: 1024
+input_height: 512
+input_width: 640
 overlap: 0.20
+epochs: 100
+batch: 2
+device: 0
 ```
 
-The checked-in defaults are 512 by 640; change either dimension as needed.
-Both dimensions must be positive multiples of 32 so YOLO does not implicitly
-pad to its feature-map stride. Run names contain `HEIGHTxWIDTH`.
+Both dimensions must be positive multiples of 32. Use a fixed positive batch size; reduce it if GPU memory is insufficient. Set `device: cpu` for CPU execution.
 
-Preparation applies the same rules to train and validation:
+## 2. Download a checkpoint
 
-- Skip a source image if its width or height is smaller than the crop.
-- Start at zero on each axis with stride `round(crop_dimension * (1-overlap))`.
-  Generate the Cartesian product of all full horizontal and vertical crops.
-  Stop each axis independently. Do not shift the last crop to the image edge,
-  pad small images, or save incomplete crops. Uncovered trailing strips are omitted.
-- Include only positive-area boxes strictly inside all four crop edges.
-  Boxes touching or crossing an edge are omitted from that crop's labels;
-  they are never clipped. An object can still be labeled in another overlapping
-  crop if it is strictly inside that crop. Image pixels are not erased.
-- Images with no surviving labels are still saved as background crops.
+```bash
+python fineTuning/download_list_yoloModels.py --models yolo26n.pt --output-dir ../weights
+```
 
-For a 640-wide crop and a 900-wide image, only x=0 is generated: the next
-start is 512, and 900-512=388 pixels cannot fill another 640-wide crop.
-Vertical crops continue independently if they fit.
+Use `--models` with several names to download several checkpoints. Running without arguments downloads all models listed by the script. Its default destination is `weights/` beside the repository.
 
-Rebuild the dataset after changing dimensions, overlap, or cropping rules:
+## 3. Prepare the tiled dataset
 
 ```bash
 python fineTuning/fineTune_yolo26_visDrone.py --config fineTuning/finetune_config.yaml --prepareData
-python fineTuning/fineTune_yolo26_visDrone.py --config fineTuning/finetune_config.yaml --models /path/to/yolo26n.pt
 ```
 
-The s21222 script's existing `--prepareData` option prepares data **then trains
-and evaluates**:
+This prepares training and validation tiles, writes `data.yaml` inside `prepared_dataset`, and exits without training. No separate annotation-conversion command is required.
+
+The preparation rules are:
+
+- Keep full tiles only. Skip images smaller than the tile and omit uncovered trailing strips.
+- Start at zero on each axis with stride `round(tile_dimension * (1 - overlap))`.
+- Label only positive-area boxes strictly inside all four tile edges. Boxes touching or crossing an edge are omitted from that tile's labels; pixels remain unchanged.
+- Keep tiles with no surviving labels as background examples.
+
+Rebuild after changing dimensions, overlap, or cropping rules. Preparation replaces generated `*_crop_*` images, labels, and caches in the configured output splits. Keep original data and generated data in separate trees.
+
+Training validates preparation metadata and image dimensions. Old or mismatched prepared data must be regenerated.
+
+## 4. Train a model
+
+Choose one workflow using the prepared dataset.
+
+### Standard YOLO26
 
 ```bash
-python fineTuning/fineTune_yolo26_s21222.py --config fineTuning/finetune_config.yaml --prepareData --weights /path/to/yolo26n.pt
+python fineTuning/fineTune_yolo26_visDrone.py --config fineTuning/finetune_config.yaml --models ../weights/yolo26n.pt
 ```
 
-Preparation replaces generated `*_crop_*` images/labels and their caches in
-the configured output splits. Original source images are kept. Source and
-output dataset trees must be separate. `data.yaml` records the size, overlap,
-and cropping policy; training rejects old/mismatched preparation metadata and
-images with the wrong dimensions.
+Pass several paths after `--models` to train checkpoints sequentially.
 
-The shared trainer and validator keep actual batches at the configured H,W.
-Ultralytics' scalar `imgsz` is the longer side; fixed rectangular batch shapes
-prevent square padding. Mosaic, mixup, and multi-scale training are disabled.
-Other configured augmentations remain active. Use a fixed positive batch size.
-YOLO convolutional architecture supports both square and rectangular tensors;
-the s21222 backbone/head stride modification is preserved.
+### Modified nano P2: s21222
 
-Automatic test evaluation also uses H,W for tile size and model prediction
-input. The existing test evaluator keeps its full-image coverage, including
-edge-aligned tiles and smaller images. All annotated GT are included in official evaluation; `test_min_visible_fraction`
-is retained as a compatibility input.
+```bash
+python fineTuning/fineTune_yolo26_s21222.py --config fineTuning/finetune_config.yaml --weights ../weights/yolo26n.pt
+```
 
-Run regression checks in the project's Ultralytics environment:
+The script creates the modified architecture and transfers compatible weights from a standard nano or nano P2 checkpoint. Unmatched layers start with fresh weights. It requires the official YOLO26-P2 architecture in your installed Ultralytics package, or an explicit `--p2-yaml` path.
+
+You may also initialize a P2 checkpoint separately:
+
+```bash
+python fineTuning/create_yolo26_p2.py --models ../weights/yolo26n.pt --yaml /path/to/yolo26-p2.yaml --output-dir ../weights_p2
+```
+
+Then pass `../weights_p2/yolo26n-p2.pt` to `--weights`. This is an initialized checkpoint with transferred weights, not a fully pretrained P2 model.
+
+If `--weights` is omitted, s21222 searches local `weights_p2/` and `weights/` directories, preferring nano P2 weights. Supplying the path explicitly makes the starting point clear.
+
+**Preparation option:** the standard trainer's `--prepareData` only prepares data. The s21222 trainer's `--prepareData` prepares data **and then trains and evaluates**.
+
+## 5. Find checkpoints and reports
+
+Both workflows save training runs and final checkpoints under `output_dir`. Run names include `HEIGHTxWIDTH`; run checkpoints are under `weights/best.pt` and `weights/last.pt`. The console prints the final checkpoint path.
+
+After training, the best checkpoint is evaluated automatically with tiled inference. Reports go to:
+
+```text
+<evaluation_dir>/<checkpoint stem>/sahi/
+```
+
+See the [evaluation guide](../eval/README.md) to interpret reports or run evaluation separately.
+
+## Resume s21222 training
+
+```bash
+python fineTuning/fineTune_yolo26_s21222.py --config fineTuning/finetune_config.yaml --resume-training true --checkpoint /path/to/run/weights/last.pt --epochs 100
+```
+
+`--epochs` is the **total target**, including completed epochs. Resuming after epoch 40 with a target of 100 runs epochs 41 through 100. The target must exceed the completed count.
+
+Use a checkpoint with optimizer state. Finalized or stripped checkpoints cannot restore an interrupted run. Resume restores model, optimizer, scaler, EMA, and epoch state. The learning-rate scheduler uses the new total horizon; other optimizer and learning-rate recipe settings retain their checkpoint values.
+
+## Training behavior and optional settings
+
+The shared trainer keeps batches at the configured height and width. Mosaic, mixup, and multi-scale training are disabled; other configured augmentations remain active.
+
+- `disable_intermediate_validation: true` skips validation between epochs and disables early stopping. Final validation and test evaluation still run for s21222.
+- `clear_cuda_each_epoch: true` enables the s21222 CUDA-cache cleanup callback and memory logging.
+- For scheduled classification-loss weighting, follow the [classification-weighted training guide](improveClassification/README.md).
+
+Automatic test evaluation covers image edges and small images, and includes all annotated ground truth. Its crop coverage differs from training preparation. `test_min_visible_fraction` remains a compatibility input.
+
+Use `--help` on an entrypoint for all options. Regression checks run in the project's Ultralytics environment:
 
 ```bash
 python -m unittest fineTuning.test_training_layout -v
 ```
 
-Change the s21222 epoch target on resume by editing `epochs` in the configuration
-or overriding it on the command line:
+## Reference: files
 
-```bash
-python fineTuning/fineTune_yolo26_s21222.py --config fineTuning/finetune_config.yaml --resume-training true --checkpoint /path/to/last.pt --epochs 100
-```
-
-`epochs` is the **total** target, including already completed epochs. After
-epoch 40, a target of 100 runs epochs 41 through 100. A target at or below the
-completed count is rejected. The new target replaces the checkpoint's saved
-target while restoring model, optimizer, scaler, EMA and epoch state. The
-learning-rate scheduler uses the new total horizon at the resumed epoch; other
-optimizer/LR recipe settings retain their checkpoint values. Use `last.pt` with
-optimizer state: finalized/stripped checkpoints cannot restore an interrupted
-run's optimizer state.
-
-
-See the [classification-loss schedule guide](improveClassification/README.md) for the optional training extension.
+| File or folder | Purpose |
+|---|---|
+| `finetune_config.yaml` | Dataset paths, crop dimensions, training settings, and output locations |
+| `download_list_yoloModels.py` | Download official YOLO26 checkpoints |
+| `create_yolo26_p2.py` | Create initialized P2 checkpoints from compatible standard weights |
+| `fineTune_yolo26_visDrone.py` | Prepare VisDrone tiles or fine-tune standard models |
+| `fineTune_yolo26_s21222.py` | Train or resume the modified nano P2 model |
+| `convert_visDrone_yolo.py` | Convert original annotations separately with `--dataset` and optional `--output` |
+| `common.py` | Configuration, tile preparation, training options, and final evaluation helpers |
+| `rectangular_training.py` | Fixed-shape trainer, validator, and prepared-data checks |
+| `test_training_layout.py` | Training, preparation, resume, and classification-schedule regression checks |
+| `improveClassification/` | Optional scheduled classification-loss weighting |

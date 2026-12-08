@@ -442,7 +442,7 @@ def evaluate_fine_tuned_model(model_path, config):
         crop_size=input_dimensions(config),
         overlap=float(config.get("overlap", 0.20)),
         prediction_conf=float(config.get("test_conf", 0.001)),
-        prediction_iou=float(config.get("test_iou", 0.7)),
+        prediction_iou=float(config.get("test_iou", 0.5)),
         merge_iou=float(config.get("test_merge_iou", 0.5)),
         min_visible_fraction=float(config.get("test_min_visible_fraction", 0.50)),
         device=config.get("device"),

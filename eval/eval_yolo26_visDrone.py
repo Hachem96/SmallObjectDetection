@@ -31,10 +31,11 @@ def evaluate_predictions(predictions, ground_truth, *, output_dir, classificatio
 
 
 def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
-              overlap=.2, crop_size=640, prediction_conf=.001, prediction_iou=.7,
+              overlap=.2, crop_size=640, prediction_conf=.001, prediction_iou=.5,
               merge_iou=.5, device=None, min_visible_fraction=.5,
               reuse_predictions=False, crop_height=None, crop_width=None, imgsz=None,
-              classification_conf=.5):
+              classification_conf=.5, *, model_factory=make_model, result_name=None,
+              quantization=None):
     """Preserve the training/CLI interface; export only the official reports.
 
     Raw full-score prediction caches are stored separately from report folders.
@@ -52,13 +53,16 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
             raise ValueError(f'{label} must be finite and in [0, 1]')
     output_dir = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT
     checkpoint = Path(model_path)
-    result_dir = output_dir / checkpoint.stem / configuration
-    cache_dir = output_dir / '.prediction_cache' / checkpoint.stem / configuration
+    result_name = result_name or checkpoint.stem
+    result_dir = output_dir / result_name / configuration
+    cache_dir = output_dir / '.prediction_cache' / result_name / configuration
     signature = dict(model=str(checkpoint.resolve()), images=str(Path(image_dir).resolve()),
         annotations=str(Path(annotation_dir).resolve()), configuration=configuration,
         crop_size=list(crop_size), imgsz=list(imgsz) if isinstance(imgsz, (tuple, list)) else imgsz,
         overlap=overlap, prediction_conf=prediction_conf, prediction_iou=prediction_iou,
         merge_iou=merge_iou, full_class_scores=True)
+    if quantization is not None:
+        signature['quantization'] = quantization
     if checkpoint.is_file():
         signature.update(model_bytes=checkpoint.stat().st_size, model_mtime_ns=checkpoint.stat().st_mtime_ns)
     ground_truth = load_visdrone_ground_truth(annotation_dir, image_dir)
@@ -76,7 +80,7 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
         for key, pred in predictions.items():
             validate_prediction(pred, key)
     else:
-        model, predictor = make_model(str(model_path))
+        model, predictor = model_factory(str(model_path))
         args = SimpleNamespace(crop_size=crop_size, imgsz=imgsz, overlap=overlap,
                                conf=prediction_conf, iou=prediction_iou, device=device, merge_iou=merge_iou)
         predictions = {}
@@ -95,8 +99,7 @@ def run_model(model_path, image_dir, annotation_dir, output_dir, configuration,
     return evaluate_predictions(predictions, ground_truth, output_dir=result_dir,
                                 classification_conf=classification_conf)
 
-def main():
-
+def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--reuse-predictions", action="store_true",
@@ -175,7 +178,10 @@ def main():
 
     parser.add_argument("--classification-conf", type=float, default=.5,
                         help="Legacy compatibility option; classification matrices use the maximum class score without a confidence cutoff")
-    args = parser.parse_args()
+    return parser
+
+
+def run_cli(parser, args, evaluate=run_model):
     if not 0 <= args.classification_conf <= 1:
         parser.error("--classification-conf must be in [0, 1]")
     try:
@@ -190,7 +196,7 @@ def main():
 
         for configuration in args.configuration:
 
-            run_model(
+            evaluate(
                 model_path=model_path,
                 image_dir=args.images,
                 annotation_dir=args.annotations,
@@ -208,6 +214,11 @@ def main():
                 reuse_predictions=args.reuse_predictions,
                 classification_conf=args.classification_conf,
             )
+
+
+def main():
+    parser = build_parser()
+    run_cli(parser, parser.parse_args())
 
 
 if __name__ == "__main__":

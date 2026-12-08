@@ -1,87 +1,97 @@
-# Classification-weighted s21222 fine-tuning
+# Classification-weighted s21222 training
 
-[Global project guide](../../README.md)
+[Project guide](../../README.md) · [Base training guide](../README.md)
 
-`fineTune_yolo26_s21222.py` in this folder delegates to the trainer in `fineTuning/`.
-It uses the same data preparation, P2/s21222 architecture, weight checks,
-rectangular inputs, augmentations, optimizer/LR schedule, CUDA cleanup,
-validation, resume behavior, checkpoint saving and final VisDrone evaluation.
-The only training-objective change is the classification loss gain schedule.
-The original script and YAML are not edited.
+Train the modified nano P2 model while gradually increasing classification-loss weight:
+
+- Keep the original gain during the first training epochs.
+- Increase it smoothly over a chosen ramp period.
+- Hold a fixed multiplier for the rest of training.
+
+This entrypoint reuses the base s21222 training pipeline, including preparation, architecture, optimizer, validation, checkpoints, and final evaluation. It changes the classification-loss gain schedule.
+
+## 1. Prepare the environment and data
+
+Follow the [base training guide](../README.md) to install dependencies, configure paths, download nano initialization weights, and prepare VisDrone tiles.
+
+Run commands from the **repository root**. Use `fineTuning/finetune_config.yaml`, or copy it and choose a separate `output_dir` to group this experiment's runs.
+
+## 2. Start training
 
 ```bash
-python fineTuning/improveClassification/fineTune_yolo26_s21222.py \
-  --config fineTuning/finetune_config.yaml \
-  --cls-unchanged-epochs 30 \
-  --cls-ramp-epochs 20 \
-  --cls-final-multiplier 2.0
+python fineTuning/improveClassification/fineTune_yolo26_s21222.py --config fineTuning/finetune_config.yaml --weights ../weights/yolo26n.pt --cls-unchanged-epochs 30 --cls-ramp-epochs 20 --cls-final-multiplier 2.0
 ```
 
-Original options such as `--prepareData`, `--weights`, `--p2-yaml`, `--epochs`,
-`--disable-intermediate-validation`, and `--resume-training true --checkpoint ...`
-still work. The default config is the `fineTuning/finetune_config.yaml`.
-Output directories/names also follow the original script; its fresh-run directory
-incrementing prevents overwrites. Use a separate output directory in a copied
-config if you want this experiment grouped separately.
+With these settings, epochs 1–30 use the original classification gain. Epochs 31–50 increase it using a half-cosine ramp. From epoch 51 onward, it stays at twice the original gain.
 
-The recommended initial experiment is:
+The schedule applies to both one-to-many and one-to-one classification losses. Assignment, classification targets, and localization-loss gains retain their base behavior. This changes classification's contribution to training; it does not set inference confidence thresholds or balance individual classes.
 
-| Epochs (one-based) | Classification gain |
-|---|---|
-| 1–30 | Original gain |
-| 31–50 | Half-cosine increase from original to 2× original |
-| 51 onward | Hold at 2× original |
+All base options are forwarded, including `--prepareData`, `--p2-yaml`, `--epochs`, and validation settings. As in the base s21222 trainer, `--prepareData` prepares data and then trains and evaluates.
 
-For zero-based epoch `e`, set `p = clip((e + 1 - N) / R, 0, 1)` and
-`cls = base_cls * [1 + (M - 1) * (1 - cos(pi*p)) / 2]`.
-With the Ultralytics default `base_cls=0.5`, the final gain is `1.0`.
-`N`, `R`, and `M` are the three CLI options above; `N >= 0`, `R >= 1`, `M >= 1`.
-This applies to both the one-to-many and one-to-one classification losses.
-Native assignment, BCE targets, box/L1/DFL gains, and YOLO26's progression between
-head losses are preserved. It increases classification's influence relative to
-localization; it is not per-class balancing or a change in inference confidence.
+## 3. Find the outputs
 
-Increasing the multiplier smoothly is a conservative starting experiment, not an
-established optimum. Start with 2×; compare against the original recipe, then
-consider 3× only if classification improves without harming localization or
-precision. Avoid continually increasing the gain without a cap. Keep validation
-enabled, compare conditional classification accuracy on localized objects plus
-per-class precision/recall and localization recall, and rerun the examination
-script at the same inference settings. Falling below a score cutoff is not proof
-that classification weighting is the cause: the score targets are quality-aware,
-and annotation, assignment and localization quality can affect scores. The share
-of rank-1 low-score cases among failures also does not give an overall error rate.
+Training runs and final evaluation reports use the locations configured for the base trainer. Fresh training runs receive incremented directories to avoid overwriting existing runs.
 
-Each run records `classification_loss_schedule.json` and
-`classification_loss_weights.csv` in its actual training directory. A second
-schedule JSON is placed beside the checkpoints; keep it when copying a checkpoint.
-Baseline trainer/model arguments remain unchanged, so resume does not accidentally
-multiply an already increased gain. Logged training classification losses include
-the scheduled gain; EMA validation loss uses the original gain for a consistent
-scale. Compare validation metrics, not the absolute training loss across gains.
+Each run also saves:
 
-Resume recovers omitted schedule options from the run's saved JSON. Explicit
-CLI schedule options override their saved values for subsequent training epochs.
-Changes are printed and recorded in `resume_schedule_changes` in both JSON files,
-including their effective epoch and old/new settings and next-epoch gains.
-Completed epochs and their weight-log rows are preserved; future or incomplete
-rows are removed when resuming. Increasing the initial unchanged epoch count may
-reduce the next classification gain back toward the baseline; previous training
-is not undone. For example, `--cls-unchanged-epochs 40 --cls-ramp-epochs 10`
-keeps the baseline through total epoch 40, ramps during epochs 41–50, and caps
-at epoch 50. If resuming past epoch 40, the ramp starts at the corresponding
-absolute epoch rather than restarting.
-For a checkpoint from the original script with no schedule JSON, defaults apply.
-The schedule uses **absolute training epochs**: resuming after epoch 40 continues
-the ramp at epoch 41; it does not wait another 30 epochs. The original script's
-checkpoint restrictions still apply: `--weights` accepts standard/P2 initialization
-weights; continuing an existing s21222 run uses a resumable `last.pt` through
-`--resume-training true --checkpoint ...` with a larger total `--epochs` target.
+- `classification_loss_schedule.json`: schedule settings and recorded resume changes.
+- `classification_loss_weights.csv`: classification gain by epoch.
+- A schedule JSON beside the checkpoints. Keep it when copying a checkpoint.
+
+Training classification losses include the scheduled gain. EMA validation loss uses the original gain for a consistent scale. Compare validation metrics rather than absolute training-loss values across different gains.
+
+## 4. Resume training
+
+```bash
+python fineTuning/improveClassification/fineTune_yolo26_s21222.py --resume-training true --checkpoint /path/to/run/weights/last.pt --epochs 100
+```
+
+Use a resumable checkpoint with optimizer state. The epoch target includes completed epochs. Omitted schedule options are recovered from the saved schedule JSON; a base-trainer checkpoint without one uses the schedule defaults.
+
+The schedule follows **absolute training epochs**. Resuming after epoch 40 continues at epoch 41 rather than restarting the unchanged period.
+
+To change future schedule behavior, pass explicit schedule options when resuming:
+
+```bash
+python fineTuning/improveClassification/fineTune_yolo26_s21222.py --resume-training true --checkpoint /path/to/run/weights/last.pt --epochs 100 --cls-unchanged-epochs 40 --cls-ramp-epochs 10
+```
+
+This uses the original gain through total epoch 40 and ramps during epochs 41–50. Changes are printed and recorded in `resume_schedule_changes`. Completed training is preserved. Increasing the unchanged period can lower the next gain toward baseline; it does not undo earlier training.
+
+## Compare the experiment
+
+Keep validation enabled and compare against a base s21222 run at the same inference settings. Check classification accuracy among detected objects alongside localization recall and per-class precision/recall.
+
+A final multiplier of 2 is a starting experiment, not an established optimum. Low class scores can also reflect annotation, assignment, or localization quality. Use the [classification-analysis tools](../../improveClassification/README.md) to inspect failures.
+
+## Schedule definition
+
+For zero-based epoch `e`, unchanged period `N`, ramp length `R`, and final multiplier `M`:
+
+```text
+p = clip((e + 1 - N) / R, 0, 1)
+cls = base_cls * (1 + (M - 1) * (1 - cos(pi * p)) / 2)
+```
+
+Require `N >= 0`, `R >= 1`, and `M >= 1`. With base gain 0.5 and multiplier 2, the final gain is 1.0. Resume recovers the original base gain rather than multiplying an already increased value.
+
+Use `--help` for the extra schedule options and base-trainer arguments. Regression checks run in the project's Ultralytics environment:
 
 ```bash
 python -m unittest fineTuning.test_training_layout -v
 ```
 
-Tests cover boundaries/capping, both loss branches, unchanged localization losses,
-classification gradients, CLI forwarding, resumed recipe recovery and a three-epoch
-CPU training run using the actual s21222 architecture with synthetic data.
+## Reference: schedule options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--cls-unchanged-epochs` | `30` | Number of initial epochs using the base gain |
+| `--cls-ramp-epochs` | `20` | Number of epochs in the smooth ramp |
+| `--cls-final-multiplier` | `2.0` | Maximum multiplier of the base classification gain |
+
+## Reference: files
+
+| File | Purpose |
+|---|---|
+| `fineTune_yolo26_s21222.py` | Add schedule options and delegate to the base s21222 trainer |
+| `classification_loss_schedule.py` | Schedule calculation, training callbacks, logging, and resume recovery |

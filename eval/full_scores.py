@@ -2,6 +2,32 @@
 import numpy as np
 
 
+def inference_student(network):
+    """Unwrap an in-progress KD checkpoint in memory, leaving its file intact.
+
+    Native training checkpoints retain DistillationModel until finalization.
+    Its student is the network to inspect/patch for full-score inference.
+    """
+    visited = set()
+    while getattr(network, "student_model", None) is not None:
+        if id(network) in visited:
+            raise ValueError("Cyclic student_model reference in distillation checkpoint")
+        visited.add(id(network))
+        wrapper = network
+        student = wrapper.student_model
+        remove_hooks = getattr(wrapper, "_remove_feature_hooks", None)
+        if callable(remove_hooks):
+            remove_hooks()
+        # load_checkpoint attaches normalized args/path to the outer wrapper.
+        # Preserve these when adopting its student, just as native finalization
+        # does, so predictor setup does not inherit stale training namespaces.
+        for attribute in ("args", "pt_path", "task"):
+            if hasattr(wrapper, attribute):
+                setattr(student, attribute, getattr(wrapper, attribute))
+        network = student
+    return network
+
+
 def make_model(checkpoint):
     import torch
     from ultralytics import YOLO
@@ -32,6 +58,7 @@ def make_model(checkpoint):
             return results
 
     model = YOLO(checkpoint)
+    model.model = inference_student(model.model)
     if model.task != "detect" or len(model.names) != 10:
         raise ValueError("Use a detection checkpoint with the 10 original VisDrone classes in definition order")
     head = model.model.model[-1]
