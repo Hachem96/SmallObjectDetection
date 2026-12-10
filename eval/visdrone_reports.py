@@ -1,4 +1,4 @@
-"""The two CSV and five HTML outputs of the official VisDrone evaluator."""
+"""CSV metrics and confusion matrices for VisDrone evaluation."""
 import csv
 from html import escape
 from itertools import product
@@ -10,7 +10,6 @@ from common.visdrone_definitions import CLASS_NAMES, MERGED_CLASS_NAMES, ORIGINA
 from eval.detection_metrics import IOU_THRESHOLDS, evaluate_group_multi_iou, overlap_matrices, selected_mask
 from eval.inference import compute_ap
 from eval.prediction_merging import merge_overlapping_predictions
-from eval.classification_thresholds import prepare_events, tune_thresholds, all_box_matrices
 from eval.gt_condition_metrics import GT_CSV_COLUMNS, gt_events, gt_group_rows
 
 GROUPS = {"overall": (0., float("inf")), **SIZE_RANGES}
@@ -110,12 +109,7 @@ def save_html(path, matrices, note, *, title='VisDrone confusion matrices'):
         detection = f"{100 * matrix['detected'] / matrix['total']:.2f}%" if matrix['total'] else 'undefined'
         matrix_title = f"{matrix['taxonomy'].title()} — {matrix['size']} — Weighted accuracy: {accuracy} — Detected objects: {detection}"
         details = f"Detected / all GT: {matrix['detected']} / {matrix['total']}. "
-        if matrix.get('threshold') is not None:
-            details += f"Classification threshold: {matrix['threshold']:.8g}. "
-        else:
-            details += 'Matching IoU > 0.5. Classification uses the maximum class score without a confidence cutoff. '
-        if 'macro_f1' in matrix:
-            details += f"Foreground macro-F1: {matrix['macro_f1']:.6f}. "
+        details += 'Matching IoU > 0.5. Classification uses the maximum class score without a confidence cutoff. '
         table = '<table><tr><th>True / Predicted</th>' + ''.join(f'<th>{escape(n)}</th>' for n in matrix['names']) + '</tr>'
         for name, row in zip(matrix['names'], counts):
             total = int(row.sum())
@@ -155,22 +149,4 @@ def save_evaluation(output, predictions, ground_truth, classification_conf=.5):
                   gt_matrices(pred, gt, names, taxonomy, classification_conf, True),
                   'Only GT with at least one predicted box at IoU > 0.5. Highest-IoU box wins; ties prefer higher confidence, then prediction index; no classification cutoff. '
                   'Weighted accuracy = correct classifications / detected GT. Detection percentage uses all GT as denominator.')
-    events = prepare_events(predictions, ground_truth, .5)
-    if len(events['gt_original']):
-        thresholds = tune_thresholds(events)['best_thresholds']
-    else:
-        thresholds = dict(original=1., merged=1.)
-    tuned = []
-    for matrix in all_box_matrices(events, thresholds):
-        if matrix['size'] == 'overall':
-            tuned.append(dict(taxonomy=matrix['taxonomy'], size='overall', counts=matrix['counts'],
-                names=matrix['class_names'], total=matrix['total_GT'], detected=matrix['detected_GT'],
-                threshold=matrix['classification_threshold'], macro_f1=matrix['macro_f1']))
-    save_html(output / 'confusion_matrices_tuned.html', tuned,
-              'Thresholds maximize foreground macro-F1 on this evaluation dataset, separately for each taxonomy; '
-              'these are fitted results, not held-out estimates. Background is excluded from macro-F1. '
-              'Class-agnostic confidence-ordered one-to-one matching uses IoU >= 0.5. '
-              'Background row = unmatched predictions; background column = missed/rejected GT; '
-              'background/background = rejected unmatched candidates. Ties prefer the higher threshold. '
-              'Detection percentage measures any-box coverage before the classification cutoff.')
-    return dict(best_thresholds=thresholds, output=str(output))
+    return dict(output=str(output))

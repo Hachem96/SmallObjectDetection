@@ -2,6 +2,21 @@
 import numpy as np
 
 
+def validate_prediction(pred, image_id):
+    n = len(pred["scores"])
+    shapes = {"boxes": (n, 4), "scores": (n,), "classes": (n,), "class_scores": (n, 10)}
+    for key, shape in shapes.items():
+        if key not in pred or np.shape(pred[key]) != shape or not np.isfinite(pred[key]).all():
+            raise ValueError(f"{image_id}: invalid/missing {key}; full-score inference is required")
+    vectors = np.asarray(pred["class_scores"])
+    labels = np.asarray(pred["classes"])
+    if (not np.isin(labels, np.arange(10)).all() or (vectors < 0).any() or (vectors > 1).any()
+            or (np.asarray(pred["boxes"])[:, 2:] <= np.asarray(pred["boxes"])[:, :2]).any()):
+        raise ValueError(f"{image_id}: invalid classes, scores or boxes")
+    if not np.allclose(vectors[np.arange(n), labels.astype(int)], pred["scores"], atol=1e-5):
+        raise ValueError(f"{image_id}: selected confidence and score vector are misaligned")
+
+
 def inference_student(network):
     """Unwrap an in-progress KD checkpoint in memory, leaving its file intact.
 

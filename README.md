@@ -1,198 +1,203 @@
 # Small-object detection with YOLO26
 
-This project provides a workflow for training and evaluating YOLO26 on small objects in aerial images. It includes tools to:
+Training and evaluation tools for small objects in aerial images:
 
-- Prepare VisDrone images and annotations as overlapping tiles.
-- Fine-tune standard YOLO26 models or a modified nano P2 architecture (`s21222`) for small-object detection.
-- Compare full-image and tiled inference, with metrics by class, object size, occlusion, and truncation.
-- Inspect predictions and classification errors, and extend experiments to xView and UAVDT.
+- Prepare VisDrone data as overlapping tiles and fine-tune YOLO26 models.
+- Build **YOLO26n-P2** and train the modified **YOLO26n-P2-s21222** architecture.
+- Evaluate these models on **VisDrone**, **UAVDT**, and **xView**, using full images or tiled inference.
+- Fine-tune on the ten VisDrone classes plus one xView target class, then evaluate each dataset separately.
+- Export AP, mAP, detection recall, and confusion matrices, with class, size (small, medium, large, Xlarge), and dataset-attribute breakdowns.
 
-Start with the VisDrone workflow below. If you already have a trained checkpoint, go straight to [Step 4: Evaluate a checkpoint](#4-evaluate-a-checkpoint). Each source folder has a focused guide linked in the reference section at the end.
+## 1. Get the data
 
-## 1. Download the dataset
+Download [VisDrone-DET](https://github.com/VisDrone/VisDrone-Dataset) train, validation, and test-dev. Keep the original `images/` and `annotations/` folders in each split.
 
-Download **VisDrone-DET** from the [official VisDrone dataset repository](https://github.com/VisDrone/VisDrone-Dataset). Under **Task 1: Object Detection in Images**, get the training, validation, and test-dev sets. Use **test-dev** for evaluation because it includes ground-truth annotations.
+Other evaluation datasets: [UAVDT](https://zenodo.org/records/14575517) and [xView](https://xviewdataset.org/). The xView training workflow uses the DatasetNinja export.
 
-Extract the datasets and keep their original `images/` and `annotations/` folders:
+## 2. Set up Python
 
-```text
-visDrone/
-  VisDrone2019-DET-train/
-    images/
-    annotations/
-  VisDrone2019-DET-val/
-    images/
-    annotations/
-  VisDrone2019-DET-test-dev/
-    images/
-    annotations/
-```
-
-You can store this directory anywhere; set its path in the training configuration. The preparation script converts the original annotations to YOLO labels, so no separate conversion step is needed.
-
-For other experiments, see the [xView dataset](https://xviewdataset.org/) and the [UAVDT dataset download](https://zenodo.org/records/14575517). Their required local layouts are described in the guides linked at the end.
-
-## 2. Set up the environment
-
-Run all commands from the **repository root**. Create a Python environment:
+Run commands from the repository root:
 
 ```bash
 python -m venv .venv
 ```
 
-Activate it in your shell:
-
-```powershell
-# Windows PowerShell
-.\.venv\Scripts\Activate.ps1
-```
+Activate with `.venv\Scripts\Activate.ps1` in PowerShell, or `source .venv/bin/activate` in Linux/WSL. Then install:
 
 ```bash
-# Linux / WSL / macOS
-source .venv/bin/activate
-```
-
-Install the dependencies:
-
-```bash
-python -m pip install --upgrade pip
 python -m pip install ultralytics opencv-python numpy pandas PyYAML Pillow matplotlib
 ```
 
-Use an Ultralytics version that includes YOLO26. The modified P2 workflow also requires its `yolo26-p2.yaml` architecture. For GPU training, install a PyTorch build compatible with your CUDA setup and use `device: 0`; use `device: cpu` for CPU execution.
+Use an Ultralytics version with YOLO26-P2 support and a CUDA-compatible PyTorch build for GPU training.
 
-## 3. Prepare the data and fine-tune
+## 3. Prepare and fine-tune
 
-### Configure your paths and training settings
+Edit [fineTuning/finetune_config.yaml](fineTuning/finetune_config.yaml): set dataset paths, a separate `prepared_dataset` output, checkpoint/report locations, batch size, and device. Relative paths resolve from the repository root.
 
-Edit [fineTuning/finetune_config.yaml](fineTuning/finetune_config.yaml) before running preparation or training. Replace the existing machine-specific paths. For example:
-
-```yaml
-root: ../visDrone
-prepared_dataset: ../visDrone_prepared_512x640
-test_images: ../visDrone/VisDrone2019-DET-test-dev/images
-test_annotations: ../visDrone/VisDrone2019-DET-test-dev/annotations
-output_dir: ../weights/customSolutions
-evaluation_dir: ../evaluation_results
-
-input_height: 512
-input_width: 640
-overlap: 0.20
-epochs: 100
-batch: 2
-device: 0
-```
-
-These are example values to update in the existing file; keep its other settings. Relative paths resolve from the working directory, which should be the repository root. On Windows, YAML paths can use forward slashes, such as `C:/datasets/visDrone`.
-
-Keep `prepared_dataset` separate from the original dataset. Both input dimensions must be positive multiples of 32. Lower `batch` if you run out of GPU memory.
-
-### Download a starting checkpoint
-
+First step, download yolo26 check points for fine tuning
 ```bash
 python fineTuning/download_list_yoloModels.py --models yolo26n.pt --output-dir ../weights
 ```
-
-### Prepare the training and validation tiles
+Prepare the dataset for fine-tuning by splitting images into overlapping tiles with a specified width, height, and overlap, and converting their annotations into YOLO labels. See [finetune_config.yaml](fineTuning/finetune_config.yaml) for data preparation parameters and output paths.
 
 ```bash
 python fineTuning/fineTune_yolo26_visDrone.py --config fineTuning/finetune_config.yaml --prepareData
 ```
 
-This creates the tiled images, YOLO labels, and `data.yaml` inside `prepared_dataset`, then exits. Only full tiles are saved, and only boxes strictly inside a tile are labeled. Images smaller than the tile are skipped. See the [fine-tuning guide](fineTuning/README.md) for the full cropping rules.
+Fine-tune a standard YOLO26 or YOLO26-P2 model on the prepared dataset.
 
-Run preparation again if you change the input dimensions or overlap. It replaces generated crops and caches in the configured output splits.
-
-### Choose a training workflow
-
-**Standard YOLO26 nano:**
+Replace the checkpoint path with your model and adjust the training settings in fineTuning/finetune_config.yaml.
 
 ```bash
-python fineTuning/fineTune_yolo26_visDrone.py --config fineTuning/finetune_config.yaml --models ../weights/yolo26n.pt
+python fineTuning/fineTune_yolo26_visDrone.py --config fineTuning/finetune_config.yaml --models /path/to/checkpoint.pt
 ```
 
-**Modified nano P2 (`s21222`):**
+Fine tune the modified architecture of YOLO26n-P2 model.
+
+The script always builds the complete modified architecture, including the P2 detection head, and accepts either initialization checkpoint:
+
+- YOLO26n: transfers compatible weights; P2-specific layers start with fresh weights.
+- YOLO26n-P2: also transfers compatible P2 weights; these are already learned only if the checkpoint was previously trained.
 
 ```bash
 python fineTuning/fineTune_yolo26_s21222.py --config fineTuning/finetune_config.yaml --weights ../weights/yolo26n.pt
 ```
+To resume an existing s21222 run, use a checkpoint with optimizer state and set the total target number of epochs:
+```bash
+python fineTuning/fineTune_yolo26_s21222.py --config fineTuning/finetune_config.yaml --resume-training true --checkpoint /path/to/last.pt --epochs 100
+```
 
-The modified trainer creates its architecture automatically and transfers compatible weights from the standard nano checkpoint. Additional layers start with fresh weights. You can also initialize it from a compatible nano P2 checkpoint; see the [fine-tuning guide](fineTuning/README.md).
+## 4. Evaluate
 
-Both workflows use the prepared dataset and automatically evaluate the trained checkpoint on the configured test set. Training runs and saved checkpoints go under `output_dir`; automatic evaluation reports go under `evaluation_dir`.
-
-To resume an interrupted **s21222** run:
+For a ten-class VisDrone checkpoint, including YOLO26n-P2 or YOLO26n-P2-s21222:
 
 ```bash
-python fineTuning/fineTune_yolo26_s21222.py --config fineTuning/finetune_config.yaml --resume-training true --checkpoint /path/to/run/weights/last.pt --epochs 100
+python eval/eval_yolo26_visDrone.py --models /path/to/best.pt --images /path/to/test-dev/images --annotations /path/to/test-dev/annotations --config fineTuning/finetune_config.yaml --configuration standard sahi --device 0 --output /path/to/results
 ```
 
-Replace `/path/to/run/weights/last.pt` with your checkpoint. It must retain optimizer state. `--epochs 100` sets the total target, including completed epochs.
+`standard` uses full images; `sahi` uses overlapping tiles. Use either or both.
 
-## 4. Evaluate a checkpoint
+For more information about evaluation options and output files, see the [evaluation guide](eval/README.md).
 
-Use a checkpoint trained with the **ten original VisDrone classes in their original order**. Replace `/path/to/best.pt` with your trained model and adjust the dataset paths:
+Use the [UAVDT guide](eval/evaluate_UAV/README.md) or [xView guide](XVIEW/README.md) for evaluation on those datasets and xView target-class training. Replace example paths with your own; use `--device cpu` for CPU inference.
 
-```bash
-python eval/eval_yolo26_visDrone.py --models /path/to/best.pt --images ../visDrone/VisDrone2019-DET-test-dev/images --annotations ../visDrone/VisDrone2019-DET-test-dev/annotations --config fineTuning/finetune_config.yaml --configuration standard sahi --device 0 --output ../evaluation_results
-```
+## Results
 
-- `standard` evaluates full images; `sahi` evaluates overlapping tiles. Use either mode alone or both for comparison.
-- `--config` reuses the configured input height, width, and overlap. Image and annotation paths are supplied separately.
-- Change `--device 0` to `--device cpu` for CPU inference.
-- Add `--reuse-predictions` to reuse an existing compatible prediction cache.
+All scores below are percentages. **AP / mAP** cells show AP at IoU 0.50 and mAP over IoU 0.50–0.95.
 
-Reports are saved separately for each checkpoint and inference mode:
+### VisDrone
 
-```text
-../evaluation_results/<checkpoint name>/<standard or sahi>/
-```
+Evaluation uses **VisDrone2019-DET test-dev**: 1,610 images and 75,102 annotated objects, with tiled inference and 20% overlap.
 
-Open `metrics_original.csv` for the ten-class results and `metrics_merged.csv` for the merged Person, Twowheeler, and vehicle results. HTML confusion matrices show classification errors; `classification_evaluation/` contains reports restricted to detected objects.
+Object size is the ground-truth bounding-box area in original image pixels:
 
-**Metric convention:** AP uses IoU 0.50. This project's MAP averages IoU thresholds 0.05, 0.10, ..., 0.95, so it differs from the common mAP50–95 convention. Detection percentage measures localization coverage regardless of class. See the [evaluation guide](eval/README.md) for report details.
-
-## 5. Visualize predictions on one image
-
-```bash
-python eval/testOneImageVisDrone.py --image /path/to/image.jpg --model /path/to/best.pt --output ./prediction.jpg --device cpu --no-show
-```
-
-This saves an annotated image. Omit `--no-show` to open it after saving. Add `--height 512 --width 640 --overlap-percent 20` to set the tile dimensions and overlap explicitly.
-
-Use `python <script-path> --help` to see an entrypoint's available options.
-
-## Other workflows
-
-- [Analyze classification errors](improveClassification/README.md) and compare confidence cutoffs selected on validation data.
-- [Train with scheduled classification-loss weighting](fineTuning/improveClassification/README.md) using the existing s21222 pipeline.
-- [Evaluate or fine-tune on xView](XVIEW/README.md), including adding one target class to a VisDrone model.
-- [Evaluate on UAVDT](eval/evaluate_UAV/README.md) or export a high-altitude subset.
-
-## Reference: folders and guides
-
-| Folder | Purpose | Guide |
+| Size | Area (pixels²) | Objects |
 |---|---|---|
-| `fineTuning/` | Checkpoint downloads, P2 initialization, VisDrone preparation, training, and resume | [Fine-tuning](fineTuning/README.md) |
-| `fineTuning/improveClassification/` | Optional scheduled classification-loss weighting during training | [Classification-loss schedule](fineTuning/improveClassification/README.md) |
-| `eval/` | VisDrone evaluation, reports, and prediction visualization | [VisDrone evaluation](eval/README.md) |
-| `improveClassification/` | Classification-error analysis and confidence-threshold comparisons | [Classification analysis](improveClassification/README.md) |
-| `XVIEW/` | xView detection evaluation and joint VisDrone/target-class fine-tuning | [xView workflows](XVIEW/README.md) |
-| `eval/evaluate_UAV/` | UAVDT evaluation, subset export, and visualization | [UAVDT workflows](eval/evaluate_UAV/README.md) |
-| `common/` | Shared class definitions, annotation loading, geometry, and dimensions | [Shared utilities](common/README.md) |
+| Small | < 16 × 16 | 27,341 |
+| Medium | 16 × 16 to < 32 × 32 | 23,475 |
+| Large | 32 × 32 to < 64 × 64 | 17,036 |
+| X-large | ≥ 64 × 64 | 7,250 |
 
-## Reference: main scripts
+#### Ten original classes
 
-Paths below are relative to the repository root. Supporting modules are documented in the folder guides above.
+| Model | Input H × W | Overall AP / mAP | Small | Medium | Large | X-large |
+|---|---|---|---|---|---|---|
+| YOLO26n | 640 × 640 | 38.99 / 22.24 | 17.25 / 6.25 | 36.36 / 17.57 | 54.01 / 32.07 | 58.81 / 38.34 |
+| YOLO26n-P2 | 640 × 640 | 40.48 / 23.09 | 18.71 / 6.93 | 38.16 / 18.69 | 54.78 / 32.80 | 57.34 / 38.37 |
+| YOLO26n-P2-s21222 | 512 × 640 | 44.34 / 25.57 | 23.96 / 9.36 | 41.85 / 21.32 | 57.51 / 35.33 | 59.04 / 39.60 |
+| YOLO26m-P2 | 512 × 640 | 43.10 / 25.10 | 22.91 / 9.22 | 41.70 / 21.44 | 57.07 / 35.50 | 56.54 / 38.17 |
+| YOLO26l-P2 | 512 × 640 | 45.98 / 27.18 | 24.86 / 10.03 | 44.34 / 23.31 | 60.11 / 37.82 | 61.26 / 42.30 |
 
-| Script or configuration | Use it to |
+Per-class results across all object sizes (AP / mAP):
+
+| Class | YOLO26n | YOLO26n-P2 | YOLO26n-P2-s21222 | YOLO26m-P2 | YOLO26l-P2 |
+|---|---|---|---|---|---|
+| pedestrian | 41.73 / 17.10 | 44.61 / 18.24 | 52.34 / 22.10 | 49.40 / 21.02 | 52.52 / 22.63 |
+| people | 24.25 / 8.50 | 29.04 / 10.27 | 34.17 / 12.60 | 31.93 / 11.66 | 34.80 / 13.33 |
+| bicycle | 17.60 / 7.38 | 17.98 / 7.88 | 21.99 / 10.33 | 23.45 / 10.81 | 25.30 / 12.22 |
+| car | 77.66 / 49.64 | 78.65 / 50.40 | 82.66 / 53.45 | 82.72 / 54.71 | 83.85 / 55.50 |
+| van | 36.35 / 25.91 | 37.99 / 26.86 | 39.56 / 28.64 | 40.20 / 28.97 | 42.83 / 31.17 |
+| truck | 42.71 / 26.78 | 44.72 / 28.30 | 47.78 / 30.58 | 46.41 / 30.33 | 51.79 / 34.72 |
+| tricycle | 28.34 / 15.93 | 28.40 / 15.91 | 30.16 / 17.61 | 29.13 / 17.09 | 33.48 / 19.53 |
+| awning-tricycle | 20.97 / 12.93 | 19.51 / 12.34 | 23.52 / 14.69 | 19.73 / 12.83 | 20.43 / 13.49 |
+| bus | 55.95 / 39.85 | 58.32 / 41.15 | 60.73 / 43.09 | 58.70 / 41.66 | 61.92 / 45.03 |
+| motor | 44.31 / 18.43 | 45.59 / 19.52 | 50.46 / 22.64 | 49.36 / 21.91 | 52.87 / 24.16 |
+
+#### Merged classes
+
+Merging measures broader categories and reduces the effect of confusion between similar labels. Ground truth and predicted labels are mapped to three groups after prediction:
+
+- **Person:** pedestrian and people.
+- **Twowheeler:** bicycle, tricycle, awning-tricycle, and motor.
+- **Vehicle:** car, van, truck, and bus.
+
+| Model | Overall AP / mAP | Small | Medium | Large | X-large |
+|---|---|---|---|---|---|
+| YOLO26n | 56.90 / 29.76 | 36.31 / 12.16 | 68.00 / 32.83 | 78.71 / 45.72 | 80.19 / 52.14 |
+| YOLO26n-P2 | 58.94 / 30.89 | 39.40 / 13.29 | 69.63 / 34.25 | 78.96 / 46.34 | 80.22 / 52.53 |
+| YOLO26n-P2-s21222 | 64.18 / 34.12 | 46.69 / 16.65 | 74.16 / 37.94 | 81.69 / 49.01 | 79.19 / 52.17 |
+| YOLO26m-P2 | 62.65 / 33.81 | 46.07 / 17.26 | 72.72 / 37.52 | 81.00 / 49.29 | 77.65 / 51.29 |
+| YOLO26l-P2 | 65.14 / 35.44 | 48.99 / 18.22 | 75.18 / 39.48 | 82.96 / 50.87 | 80.75 / 54.15 |
+
+| Merged class | YOLO26n | YOLO26n-P2 | YOLO26n-P2-s21222 | YOLO26m-P2 | YOLO26l-P2 |
+|---|---|---|---|---|---|
+| Person | 41.09 / 16.27 | 44.66 / 17.67 | 52.08 / 21.38 | 49.30 / 20.29 | 52.29 / 21.89 |
+| Twowheeler | 48.81 / 21.23 | 50.42 / 22.44 | 54.37 / 25.15 | 52.51 / 24.19 | 56.01 / 26.49 |
+| Vehicle | 80.81 / 51.78 | 81.74 / 52.55 | 86.11 / 55.82 | 86.14 / 56.95 | 87.11 / 57.95 |
+
+### UAVDT
+
+**YOLO26n-P2-s21222** is evaluated on 16,592 UAVDT test frames with 512 × 640 tiles and 20% overlap. Car, truck, and bus are evaluated separately or merged into one **Vehicle** class to measure vehicle detection without distinguishing vehicle types.
+
+#### Overall comparison
+
+| Classes | Objects | AP | mAP |
+|---|---|---|---|
+| Original: car, truck, bus | 375,884 | 38.53 | 19.84 |
+| Merged: Vehicle | 375,884 | 69.18 | 31.60 |
+
+#### Merged Vehicle class by size
+
+| Size | Objects | AP | mAP |
+|---|---|---|---|
+| Small | 75,318 | 36.27 | 8.50 |
+| Medium | 206,120 | 68.02 | 26.67 |
+| Large | 74,387 | 88.89 | 54.23 |
+| X-large | 20,059 | 80.66 | 57.27 |
+
+### xView localization
+
+The VisDrone-trained **YOLO26n-P2-s21222** is tested on 601,678 xView training-set objects across 60 classes. This measures **localization recall**, ignoring predicted labels, at IoU > 0.50. Images are resized before tiled inference.
+
+| Image scale | Overall recall | Excavator recall | Cargo plane recall |
+|---|---|---|---|
+| Original | 39.98 | 70.09 | 11.70 |
+| 1/2 | 20.99 | 56.97 | 12.95 |
+| 1/4 | 3.47 | 17.61 | 25.49 |
+
+### Fine-tuning one xView target class
+
+The model learns **11 classes**: the original ten VisDrone classes plus excavator or cargo plane. Selected objects include training and validation sources, which are excluded from evaluation. Cargo-plane images are downsampled by 4 to obtain medium objects; excavator images retain their original resolution.
+
+| Target | Selected objects | Test objects | New class AP / mAP | New class recall | VisDrone AP / mAP |
+|---|---|---|---|---|---|
+| Cargo plane | 413 | 305 | 55.98 / 23.79 | 83.61 | 43.70 / 25.12 |
+| Cargo plane | 500 | 218 | 62.89 / 28.56 | 89.45 | 43.18 / 24.71 |
+| Excavator | 400 | 446 | 8.30 / 3.74 | 70.63 | 43.98 / 25.31 |
+| Excavator | 600 | 246 | 12.77 / 6.28 | 78.86 | 41.14 / 23.33 |
+
+Possible reasons for the low excavator AP include:
+
+- **Confusion with similar objects:** Some excavator predictions overlap equipment labeled as bulldozers, graders, or trucks.
+- **Possible missing annotations:** Several unmatched predictions appear to cover excavator-like machinery, but their identity requires manual verification.
+- **Localization errors and duplicate boxes:** Some predictions overlap real excavators insufficiently or detect the same object more than once.
+
+## Folder guide
+
+| Folder | Purpose |
 |---|---|
-| `fineTuning/finetune_config.yaml` | Set dataset paths, output locations, tile dimensions, and training settings |
-| `fineTuning/download_list_yoloModels.py` | Download official YOLO26 checkpoints |
-| `fineTuning/create_yolo26_p2.py` | Initialize a P2 checkpoint from standard weights and a supplied P2 architecture YAML |
-| `fineTuning/fineTune_yolo26_visDrone.py` | Prepare VisDrone tiles or fine-tune standard checkpoints |
-| `fineTuning/fineTune_yolo26_s21222.py` | Train or resume the modified nano P2 model |
-| `eval/eval_yolo26_visDrone.py` | Evaluate a checkpoint using full-image or tiled inference |
-| `eval/testOneImageVisDrone.py` | Save predictions drawn on a single image |
-| `count_visdrone_sizes.py` | Count annotated objects by size |
-| `count_visdrone_attributes.py` | Count annotated objects by dataset attributes |
+| [fineTuning/](fineTuning/README.md) | Data preparation, standard/P2 models, s21222 training, and resume |
+| [eval/](eval/README.md) | VisDrone evaluation and reports |
+| [eval/evaluate_UAV/](eval/evaluate_UAV/README.md) | UAVDT evaluation |
+| [XVIEW/](XVIEW/README.md) | xView evaluation and VisDrone + target-class training |
+| [common/](common/README.md) | Shared classes, annotations, geometry, and input dimensions |

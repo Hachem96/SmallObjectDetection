@@ -19,8 +19,7 @@ from common.visdrone_data import (
     crop_ground_truth, prepare_tiled_ground_truth,
 )
 from eval.inference import predict_standard, predict_tiled, compute_ap
-from eval.full_scores import make_model, predict
-from eval.examineClassification import validate_prediction
+from eval.full_scores import make_model, predict, validate_prediction
 from eval.visdrone_reports import save_evaluation
 
 DEFAULT_OUTPUT = ROOT.parent / 'evaluation_results'

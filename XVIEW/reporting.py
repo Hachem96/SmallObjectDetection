@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from common.visdrone_definitions import SIZE_RANGES
-from eval.detection_metrics import evaluate_group_multi_iou, overlap_matrices, selected_mask
+from eval.detection_metrics import evaluate_group_multi_iou
 from eval.inference import compute_ap
 from eval.visdrone_reports import CSV_COLUMNS, IOU_THRESHOLDS, csv_rows, gt_matrices, save_html
 from XVIEW.inference import match_objects, nms
@@ -60,59 +60,8 @@ def scope_dataset(raw_predictions, ground_truth, classes):
     return predictions, local_gt
 
 
-def tune_matrix(predictions, ground_truth, names, dataset):
-    """Exact foreground macro-F1 cutoff using fixed one-to-one localization events."""
-    k = len(names)
-    support = np.zeros(k, dtype=np.int64)
-    scores, truths, labels = [], [], []
-    total = covered = 0
-    for key, gt in ground_truth.items():
-        pred = predictions[key]
-        truth = np.asarray(gt['classes'], dtype=int)
-        support += np.bincount(truth, minlength=k)
-        total += len(truth)
-        ious, _ = overlap_matrices(pred['boxes'], gt['boxes'])
-        covered += int((ious >= .5).any(axis=0).sum())
-        regions, _ = overlap_matrices(pred['boxes'], gt.get('ignored_boxes', []))
-        matched = np.zeros(len(truth), bool)
-        for p in np.argsort(-pred['scores'], kind='stable'):
-            available = np.where(matched, -1., ious[p])
-            best = int(available.argmax()) if len(available) else -1
-            if best >= 0 and available[best] >= .5:
-                matched[best] = True
-                true = int(truth[best])
-            elif regions.shape[1] and regions[p].max() >= .5:
-                continue
-            else:
-                true = k
-            scores.append(float(pred['scores'][p]))
-            truths.append(true)
-            labels.append(int(pred['classes'][p]))
-    scores, truths, labels = np.asarray(scores), np.asarray(truths, int), np.asarray(labels, int)
-    order = np.argsort(-scores, kind='stable')
-    scores, truths, labels = scores[order], truths[order], labels[order]
-    thresholds = np.unique(np.r_[scores, 0., 1.])[::-1]
-    accepted = np.searchsorted(-scores, -thresholds, side='right')
-    objective = np.zeros(len(thresholds))
-    for c in range(k):
-        predicted = np.r_[0, np.cumsum(labels == c)][accepted]
-        tp = np.r_[0, np.cumsum((truths == c) & (labels == c))][accepted]
-        objective += np.divide(2 * tp, support[c] + predicted, out=np.zeros(len(thresholds)), where=support[c] + predicted > 0)
-    objective /= k
-    best = int(np.argmax(objective))
-    threshold = float(thresholds[best])
-    matrix = np.zeros((k + 1, k + 1), dtype=np.int64)
-    matrix[:k, k] = support
-    matrix[k, k] = int((truths == k).sum())
-    for true, predicted in zip(truths[:accepted[best]], labels[:accepted[best]]):
-        matrix[true, k] -= 1
-        matrix[true, predicted] += 1
-    return dict(taxonomy=dataset, size='overall', counts=matrix, names=[*names, 'background'],
-                total=total, detected=covered, threshold=threshold, macro_f1=float(objective[best]))
-
-
 def save_dataset_reports(output, raw, ground_truth, classes, confidence, dataset):
-    """Write metrics, recall and three HTMLs without an unannotated class or merged view."""
+    """Write dataset-scoped metrics, recall, and confusion matrices."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     predictions, gt = scope_dataset(raw, ground_truth, classes)
@@ -147,11 +96,3 @@ def save_dataset_reports(output, raw, ground_truth, classes, confidence, dataset
         gt_matrices(predictions, gt, names, dataset, confidence, True),
         common + 'Only geometrically detected GT participate; no confidence cutoff. Weighted accuracy uses detected GT.',
         title=f'{dataset} — classification of detected GT')
-    tuned = tune_matrix(predictions, gt, names, dataset)
-    save_html(output / 'confusion_matrices_tuned.html', [tuned],
-        'The confidence threshold maximizes foreground macro-F1 on this evaluation dataset. '
-        'These are fitted results, not a held-out estimate. Confidence-ordered one-to-one matching uses IoU >= 0.5. '
-        'Background row = unmatched predictions; column = missed/rejected GT; background/background = rejected unmatched candidates. '
-        'Macro-F1 excludes background and includes every foreground class with zero division set to zero. '
-        'Weighted accuracy = correctly classified accepted GT / all GT. Ties prefer the higher threshold. '
-        'Detection percentage is any-box coverage before thresholding.', title=f'{dataset} — macro-F1 threshold tuning')

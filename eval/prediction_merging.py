@@ -1,7 +1,7 @@
 """Merge overlapping predictions by keeping the highest-confidence box."""
 import numpy as np
 from eval.detection_metrics import overlap_matrices
-from eval.examineClassification import validate_prediction
+from eval.full_scores import validate_prediction
 
 
 def merge_overlapping_predictions(prediction, iou_threshold):
